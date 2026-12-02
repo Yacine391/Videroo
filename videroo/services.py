@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    comptes, config, db, fichiers, media, montage, parser_v6, reglages, runner,
+    comptes, condense, config, db, diction, fichiers, media, montage, parser_v6, reglages, runner,
     srt,
 )
 from .adapters import base as abase
@@ -348,6 +348,7 @@ def analyser_pack(
 
     resultat = _analyser_pack(texte, type_histoire, projet_id)
     if resultat.type_document != "metaprompt":
+        repris = False
         if not resultat.personnages and projet_id:
             # Un pack sans planches (« utiliser les planches validées ») garde
             # les personnages déjà rangés dans le projet : sinon l'import les
@@ -359,12 +360,198 @@ def analyser_pack(
                  "lien": p["lien"], "prompt_planche": p["prompt_planche"]}
                 for p in personnages_connus(projet_id)
             ]
+            _completer_par_la_serie(projet_id, resultat)
+            repris = bool(resultat.personnages)
             if resultat.personnages:
                 resultat.avertissements = [
-                    a for a in resultat.avertissements if a.cible != "personnages"
+                    a for a in resultat.avertissements
+                    if a.cible != "personnages"
+                    and "ne correspond à aucune planche" not in a.message
                 ]
+                # Le lecteur a rapproché les « Références » des plans alors que la
+                # liste était vide : sans ce second passage, aucun plan n'a de
+                # personnage (20 novembre 2026, Secret Pets épisode 13 : les 10
+                # scènes refusées, « Rox » et « Kiki » compris).
+                parser_v6._lier_refs(resultat)
         lecteur_souple.completer(texte or "", resultat)
+        if repris:
+            _distribution_du_pack(resultat)
+        _relire_les_avertissements(texte or "", resultat)
     return resultat
+
+
+def _distribution_du_pack(resultat: parser_v6.ResultatImport) -> None:
+    """Les personnages repris du projet ne valent que si le pack en cite au moins un.
+
+    2 décembre 2026 : « Le pote de mon frère » (Inaya, Rayan, Mehdi, Imen) collé
+    dans une partie du « Mariage forcé ». Le pack nomme ses personnages sans
+    codes ; l'import leur a substitué Nour, Amine… qu'aucun plan ne cite, et les
+    16 scènes ont été refusées. Quand aucun plan ne cite un seul personnage
+    repris, c'est la distribution du pack qui compte : un personnage par nom
+    cité, comme pour une nouvelle série.
+    """
+    from . import lecteur_souple
+
+    citees = [s for s in resultat.scenes if s.get("refs_noms")]
+    if not citees or any(s.get("refs_codes") for s in resultat.scenes):
+        return
+    anciens = [p["surnom"] for p in resultat.personnages]
+    resultat.personnages = []
+    resultat.avertissements = [
+        a for a in resultat.avertissements
+        if "ne correspond à aucune planche" not in a.message
+    ]
+    lecteur_souple._personnages_depuis_les_references(resultat, citees)
+    parser_v6._lier_refs(resultat)
+    codes = {p["code"] for p in resultat.personnages}
+    for scene in citees:
+        video = scene.get("refs_video") or []
+        if not video or not set(video) <= codes:
+            scene["refs_video"] = list(scene["refs_codes"])
+    resultat.avertir(
+        "suspect", "personnages",
+        "Aucun plan de ce pack ne cite les personnages du projet ("
+        + ", ".join(anciens) + ") : ce sont ceux que le pack nomme qui sont gardés.",
+    )
+
+
+def _relire_les_avertissements(texte: str, resultat: parser_v6.ResultatImport) -> None:
+    """Ce que l'import doit te dire — et ce qu'il ne doit plus te dire.
+
+    Le premier lecteur écrit « aucune scène détectée » avant que le second en
+    trouve seize : ces phrases contredites restaient affichées (27/11/2026).
+    On ajoute aussi les deux vérifications qui évitent les mauvaises surprises
+    à la génération : une réplique qui n'est pas la même dans le scénario et
+    dans le prompt vidéo, et un prompt vidéo impossible à compacter.
+    """
+    contredits = []
+    # Un pack lu « par ses étiquettes » n'est pas un pack V6 : la règle du
+    # méchant, propre au V6, n'a pas à lui être réclamée.
+    souple = any(a.message.startswith("Format de pack inconnu") for a in resultat.avertissements)
+    if resultat.scenes:
+        contredits.append("Aucune scène détectée")
+        if souple:
+            contredits.append("Règle du méchant absente")
+    if resultat.personnages:
+        contredits.append("Aucune planche de référence trouvée")
+    inconnues = getattr(resultat, "etiquettes_inconnues", None)
+    for a in resultat.avertissements:
+        if a.message.startswith("Format de pack inconnu") and not inconnues:
+            a.message = (f"Pack lu par ses étiquettes : {len(resultat.scenes)} scène(s) "
+                         "repérée(s), toutes les étiquettes sont comprises.")
+    resultat.avertissements = [
+        a for a in resultat.avertissements
+        if not any(a.message.startswith(c) for c in contredits)
+    ]
+    for ecart in condense.repliques_divergentes(texte):
+        details = " ; ".join(
+            f"scénario « {a} » / prompt vidéo « {b} »" for a, b in ecart["ecarts"][:4])
+        resultat.avertir(
+            "suspect", f"scene {ecart['numero']}",
+            f"Clip {ecart['numero']} : le scénario et le prompt vidéo ne disent pas la même "
+            f"réplique — {details}. C'est le prompt vidéo qui sera joué : corrige le pack (ou "
+            "la scène dans l'onglet Scènes) si ce n'est pas la bonne version.",
+        )
+    # Mots à reformuler et limite de longueur : deux contraintes de Dreamina
+    # Seedance. Grok reçoit le prompt du pack tel quel, en entier (décision du
+    # 30 novembre 2026) : on ne lui réclame ni l'un ni l'autre.
+    if reglages.fournisseur_video() != "dreamina":
+        return
+    for s in resultat.scenes:
+        trouves = diction.risques([d.get("texte") or "" for d in s.get("dialogues") or []])
+        if trouves:
+            resultat.avertir(
+                "suspect", f"scene {s['numero']}",
+                f"Scène {s['numero']} — risque de diction : " + " ; ".join(trouves)
+                + ". Le moteur vidéo a déjà buté sur ces mots : reformule avant de lancer.",
+            )
+        prompt = (s.get("prompt_video") or "").strip()
+        if not prompt:
+            continue
+        compact = condense.condenser(prompt, s.get("duree"))
+        if not compact.tient:
+            resultat.avertir(
+                "manquant", f"scene {s['numero']}",
+                f"Scène {s['numero']} : même compacté, le prompt vidéo fait "
+                f"{len(compact.texte)} caractères (limite {compact.budget}). Raccourcis son "
+                "« prompt vidéo condensé » dans l'onglet Scènes avant de lancer.",
+            )
+
+
+def _ascendance(projet_id: int) -> list[int]:
+    """Les parties précédentes de ce projet, de la plus récente à la plus ancienne."""
+    vus: set[int] = {projet_id}
+    chaine: list[int] = []
+    suivant = projet(projet_id).get("partie_de")
+    while suivant and suivant not in vus:
+        vus.add(suivant)
+        chaine.append(suivant)
+        ligne = db.q1("SELECT partie_de FROM projets WHERE id=?", (suivant,))
+        suivant = ligne["partie_de"] if ligne else None
+    return chaine
+
+
+def _completer_par_la_serie(projet_id: int, resultat: parser_v6.ResultatImport) -> None:
+    """Un pack sans liste de personnages cite parfois un personnage absent de la
+    partie précédente : on le reprend de la partie de la série où il apparaît.
+
+    20 novembre 2026, Secret Pets épisode 13 : Pixel, Splash et Mochi revenaient
+    après plusieurs épisodes d'absence. Le projet ne connaissait que Kiki, Juan,
+    Pablo et Rox : les plans qui les citaient restaient sans personnage. Rien
+    n'est inventé : un nom introuvable dans toute la série reste signalé.
+    """
+    def cle(nom: str) -> str:
+        return parser_v6._sans_accents(nom or "").strip().upper()
+
+    connus = {cle(p["surnom"]) for p in resultat.personnages}
+    manquants: list[str] = []
+    for scene in resultat.scenes:
+        for ref in scene.get("refs_noms") or []:
+            nom = cle(ref.get("nom") or "")
+            if nom and not ref.get("code") and nom not in connus and nom not in manquants:
+                manquants.append(nom)
+    if not manquants:
+        return
+
+    champs = ("code", "surnom", "etat", "espece", "role", "age", "genre", "voix",
+              "etiquette_grok", "lien", "prompt_planche")
+    trouves: dict[str, dict] = {}
+    for pid in _ascendance(projet_id):
+        for p in db.q(
+            f"SELECT {', '.join(champs)} FROM personnages WHERE projet_id=? ORDER BY ordre, id",
+            (pid,),
+        ):
+            nom = cle(p["surnom"])
+            if nom in manquants and nom not in trouves:
+                trouves[nom] = {c: (p[c] or "") for c in champs}
+        if len(trouves) == len(manquants):
+            break
+    if not trouves:
+        return
+
+    numeros = [
+        int(m.group(1)) for p in resultat.personnages
+        if (m := re.fullmatch(r"R(\d+)", (p["code"] or "").upper()))
+    ]
+    prochain = max(numeros, default=0) + 1
+    repris: list[str] = []
+    for nom in manquants:
+        if nom not in trouves:
+            continue
+        p = trouves[nom]
+        p["code"] = f"R{prochain}"
+        p["etat"] = p["etat"] or "UNIQUE"
+        # Sa planche existe déjà (épisode d'origine, chat ChatGPT de la série) :
+        # ce pack ne la fait pas générer. Garder le prompt la ferait refaire.
+        p["prompt_planche"] = ""
+        prochain += 1
+        resultat.personnages.append(p)
+        repris.append(f"{p['code']} {p['surnom']}")
+    resultat.avertir(
+        "info", "personnages repris",
+        "Repris d'un épisode précédent de la série, car le pack ne les décrit pas : "
+        + ", ".join(repris) + ".",
+    )
 
 
 def _analyser_pack(
@@ -418,6 +605,64 @@ def _analyser_pack(
     return resultat
 
 
+def _scenario_sans_prompts(resultat: parser_v6.ResultatImport) -> bool:
+    """Des scènes, mais aucun prompt nulle part, ni d'étiquette qui pourrait en porter.
+
+    20 novembre 2026, épisode 7 d'une série : le scénario de relecture seul a été
+    importé. 4 scènes vides, « 0 point à corriger », « Prêt à lancer », puis chaque
+    scène refusée au lancement. Un format nouveau, lui, range ses prompts sous une
+    étiquette inconnue répétée de plan en plan : celui-là passe, pour que l'onglet
+    Histoire propose de l'apprendre.
+    """
+    if not resultat.scenes:
+        return False
+    if any(s.get("prompt_image") or s.get("prompt_video") for s in resultat.scenes):
+        return False
+    repetee = min(2, len(resultat.scenes))
+    return not any(
+        len(e.get("scenes") or []) >= repetee for e in resultat.etiquettes_inconnues or []
+    )
+
+
+def _refuser_une_autre_histoire(
+    projet_id: int, pr: dict, resultat: parser_v6.ResultatImport
+) -> None:
+    """Refuse un pack dont aucun personnage n'est dans le projet, si ce projet a
+    déjà une histoire à lui : des images ou vidéos obtenues, ou une partie
+    précédente dans sa série.
+
+    2 décembre 2026 : l'épisode 4 du « Pote de mon frère » collé dans la
+    partie 12 du « Mariage forcé », terminée. L'import a détaché ses 16 images
+    et 16 vidéos, et la chaîne aurait envoyé l'autre histoire dans les chats
+    ChatGPT et Grok du « Mariage forcé ». Rien n'est écrit : on le dit.
+    """
+    def cle(nom: str) -> str:
+        return parser_v6._sans_accents(nom or "").strip().upper()
+
+    actuels = [p["surnom"] for p in db.q(
+        "SELECT surnom FROM personnages WHERE projet_id=? ORDER BY ordre, id", (projet_id,)
+    ) if cle(p["surnom"])]
+    nouveaux = [p["surnom"] for p in resultat.personnages if cle(p["surnom"])]
+    if not actuels or not nouveaux or {cle(n) for n in actuels} & {cle(n) for n in nouveaux}:
+        return
+    medias = db.q1(
+        "SELECT COUNT(*) AS n FROM scenes WHERE projet_id=?"
+        " AND (image_path IS NOT NULL OR video_path IS NOT NULL)",
+        (projet_id,),
+    )["n"]
+    if not medias and not pr.get("partie_de"):
+        return
+    deja = (f"{medias} scène(s) y ont déjà leur image ou leur vidéo"
+            if medias else "c'est la suite d'une partie précédente")
+    raise ErreurMetier(
+        "Ce pack raconte une autre histoire que ce projet : ses personnages ("
+        + ", ".join(nouveaux) + ") ne sont pas ceux du projet ("
+        + ", ".join(actuels) + f"), et {deja}. Rien n'a été enregistré, le projet "
+        "est resté tel qu'il était. Colle ce pack dans le projet de sa série (ou "
+        "crée un nouveau projet)."
+    )
+
+
 def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
     """Ecrit le pack analyse dans la base. Conserve les medias déjà obtenus."""
     if resultat.type_document == "metaprompt":
@@ -430,9 +675,18 @@ def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
             "Aucune scène ni personnage n'a pu être lu. Vérifie le document : "
             "rien n'a été enregistré."
         )
+    if _scenario_sans_prompts(resultat):
+        raise ErreurMetier(
+            f"Ce texte est un scénario sans prompts : aucune des {len(resultat.scenes)} "
+            "scènes n'a de prompt image ni de prompt vidéo, il n'y a donc rien à "
+            "générer. Rien n'a été enregistré, le projet est resté tel qu'il était. "
+            "Colle le pack complet, avec le prompt image et le prompt vidéo de chaque "
+            "plan (demande-le à ChatGPT à partir de ce scénario)."
+        )
 
     pr = projet(projet_id)
     dossier = Path(pr["dossier"])
+    _refuser_une_autre_histoire(projet_id, pr, resultat)
 
     # Clé = code ET nom : si un réimport renumérote (R4 était Kenza, devient Amira),
     # Amira ne doit pas hériter de l'image de Kenza.
@@ -490,6 +744,19 @@ def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
         elif video_path and (ancien.get("prompt_video") or "").strip() != (s["prompt_video"] or "").strip():
             mettre_de_cote(video_path)
             video_path = None
+        # Les photos de décor suivent le plan : un prompt image changé n'est plus
+        # le même plan, elles restent sur le disque mais ne lui sont plus jointes.
+        decors = ancien.get("decors") if (
+            (ancien.get("prompt_image") or "").strip() == (s["prompt_image"] or "").strip()
+        ) else None
+        # Le condensé ne vaut que pour le prompt vidéo dont il est tiré.
+        court = ancien.get("prompt_video_court") if (
+            (ancien.get("prompt_video") or "").strip() == (s["prompt_video"] or "").strip()
+        ) else None
+        if not (court or "").strip() and (s["prompt_video"] or "").strip():
+            # Compacté dès l'import (Dreamina : 4 000 caractères), visible et
+            # modifiable dans l'onglet Scènes. Le prompt du pack reste intact.
+            court = condense.condenser(s["prompt_video"], s["duree"]).texte
         if image_path and not fichiers.fichier_utilisable(image_path):
             image_path = None
         if video_path and not fichiers.fichier_utilisable(video_path):
@@ -500,8 +767,8 @@ def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
             " prompt_image,"
             " prompt_video, version_video, dialogues, nb_repliques, nb_mots,"
             " image_path, image_origine, video_path, video_origine, video_duree,"
-            " video_audio, trim_debut, trim_fin, valide)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " video_audio, trim_debut, trim_fin, valide, decors, prompt_video_court)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 projet_id, s["numero"], s["titre"], s["emoji"], s["duree"], s["attache"],
                 s["inventaire"], s["ce_qui_change"],
@@ -513,7 +780,7 @@ def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
                 image_path, ancien.get("image_origine"), video_path,
                 ancien.get("video_origine"), ancien.get("video_duree"),
                 ancien.get("video_audio"), ancien.get("trim_debut") or 0,
-                ancien.get("trim_fin") or 0, 0,
+                ancien.get("trim_fin") or 0, 0, decors, court,
             ),
         )
 
@@ -611,7 +878,45 @@ def maj_personnage(personnage_id: int, champs: dict[str, Any]) -> None:
 CHAMPS_SCENE = {
     "titre", "emoji", "duree", "attache", "inventaire", "ce_qui_change",
     "prompt_image", "prompt_video", "version_video", "trim_debut", "trim_fin",
+    # La version condensée envoyée à Dreamina (4 000 caractères au plus) : sans
+    # ce champ, « raccourcis le prompt condensé » était une consigne impossible.
+    "prompt_video_court",
 }
+
+
+def repliques_de(prompt_video: str) -> dict:
+    """Les répliques lues dans un prompt vidéo, avec leurs deux compteurs."""
+    dialogues = parser_v6._extraire_dialogues(prompt_video or "")
+    return {
+        "dialogues": json.dumps(dialogues, ensure_ascii=False),
+        "nb_repliques": len(dialogues),
+        "nb_mots": sum(len(str(d.get("texte", "")).split()) for d in dialogues),
+    }
+
+
+def _suivre_le_prompt_video(scene_id: int, retenus: dict[str, Any]) -> None:
+    """Un prompt vidéo corrigé à la main entraîne ce qui en est tiré.
+
+    Sans cela, corriger une réplique dans l'onglet Scènes ne changeait ni le
+    texte envoyé à Dreamina (le condensé gardait l'ancienne) ni les répliques
+    que le contrôle de diction compare à la vidéo.
+    """
+    ancien = db.q1("SELECT * FROM scenes WHERE id=?", (scene_id,))
+    if not ancien:
+        return
+    neuf = (retenus["prompt_video"] or "").replace("\r\n", "\n")
+    retenus["prompt_video"] = neuf
+    if neuf.strip() == (ancien["prompt_video"] or "").replace("\r\n", "\n").strip():
+        retenus.pop("prompt_video")  # inchangé : le condensé saisi reste maître
+        if "prompt_video_court" in retenus:
+            retenus["prompt_video_court"] = retenus["prompt_video_court"].replace("\r\n", "\n")
+        return
+    retenus.update(repliques_de(neuf))
+    saisi = (retenus.get("prompt_video_court") or "").replace("\r\n", "\n").strip()
+    if not saisi or saisi == (ancien["prompt_video_court"] or "").strip():
+        # Le condensé n'a pas été retouché en même temps : il est refait.
+        duree = retenus.get("duree") or ancien["duree"]
+        retenus["prompt_video_court"] = condense.condenser(neuf, duree).texte
 
 
 def maj_scene(scene_id: int, champs: dict[str, Any]) -> None:
@@ -621,6 +926,8 @@ def maj_scene(scene_id: int, champs: dict[str, Any]) -> None:
         if isinstance(codes, str):
             codes = [c.strip().upper() for c in codes.replace(";", ",").split(",") if c.strip()]
         retenus["refs_codes"] = json.dumps(codes, ensure_ascii=False)
+    if "prompt_video" in retenus:
+        _suivre_le_prompt_video(scene_id, retenus)
     if not retenus:
         return
     assignations = ", ".join(f"{k}=?" for k in retenus)
@@ -674,8 +981,8 @@ def problemes_scene(scene: dict, codes_connus: set[str]) -> list[str]:
             "durée introuvable dans le pack (onglet Histoire : dis à l'application "
             "quelle étiquette donne la durée)"
         )
-    elif scene.get("duree") not in config.DUREES_GROK:
-        soucis.append(f"durée {scene.get('duree')} s non prise en charge par Grok")
+    elif scene.get("duree") not in reglages.durees_grok():
+        soucis.append(f"durée {scene.get('duree')} s non prise en charge par le moteur vidéo")
     codes = db.charger_json(scene.get("refs_codes"), [])
     if not codes and not plan_sans_personnage(scene):
         inconnus = references_non_reconnues(scene)
@@ -804,6 +1111,12 @@ def detail(projet_id: int) -> dict:
         d["video_ok"] = fichiers.fichier_utilisable(s["video_path"])
         d["problemes"] = problemes_scene(d, codes_connus)
         d["etat"] = etat_scene(d)
+        # Ce que le compactage a retiré du prompt du pack, pour que tu le voies
+        # (seulement tant que le condensé est celui de l'application).
+        compact = condense.condenser(s["prompt_video"] or "", s["duree"])
+        d["risque_diction"] = diction.alerte(s)
+        d["court_retire"] = (
+            compact.retire if compact.texte == (s["prompt_video_court"] or "") else [])
         d["duree_utile"] = max(
             0.0, (s["video_duree"] or 0) - (s["trim_debut"] or 0) - (s["trim_fin"] or 0)
         )
@@ -846,6 +1159,65 @@ def etat_scene(scene: dict) -> str:
 EXT_IMAGE = {".png", ".jpg", ".jpeg", ".webp"}
 EXT_VIDEO = {".mp4", ".mov", ".webm", ".mkv"}
 EXT_AUDIO = {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
+
+
+def joindre_decors(
+    projet_id: int, numeros: list[int], photos: list[tuple[str, bytes]]
+) -> list[str]:
+    """Range des photos de décor (moodboard) et les joint à l'image de ces scènes.
+
+    Elles partent chez ChatGPT après les planches, sous leur nom d'origine,
+    pour l'image de départ seulement : Grok anime l'image validée, il n'en a
+    pas besoin. Rien n'est généré ici.
+    """
+    pr = projet(projet_id)
+    if not photos:
+        raise ErreurMetier("Aucune photo de décor fournie.")
+    scenes = {
+        s["numero"]: s
+        for s in db.q("SELECT id, numero, decors FROM scenes WHERE projet_id=?", (projet_id,))
+    }
+    absents = [n for n in numeros if n not in scenes]
+    if not numeros or absents:
+        raise ErreurMetier(
+            "Scène(s) introuvable(s) : " + ", ".join(str(n) for n in absents or ["aucune"])
+        )
+    chemins: list[str] = []
+    for nom, donnees in photos:
+        if not donnees:
+            raise ErreurMetier(f"{nom} : fichier vide.")
+        if Path(nom or "").suffix.lower() not in EXT_IMAGE:
+            raise ErreurMetier(
+                f"{nom} : extension refusée pour une photo de décor "
+                f"(attendu : {', '.join(sorted(EXT_IMAGE))})."
+            )
+        cible = fichiers.chemin_decor(pr["dossier"], nom)
+        cible.parent.mkdir(parents=True, exist_ok=True)
+        fichiers.verifier_appartenance(cible.parent, projet_id, pr["dossier"])
+        if fichiers.fichier_utilisable(cible) and cible.read_bytes() != donnees:
+            raise ErreurMetier(
+                f"Une autre photo porte déjà le nom {cible.name} dans ce projet. "
+                "Renomme la nouvelle avant de la joindre."
+            )
+        cible.write_bytes(donnees)
+        infos = media.analyser_media(cible)
+        if not infos.lisible:
+            cible.unlink(missing_ok=True)
+            raise ErreurMetier(f"{nom} : {infos.erreur or 'image illisible'}. Rien n'a été joint.")
+        chemins.append(str(cible))
+    for n in numeros:
+        deja = db.charger_json(scenes[n]["decors"], []) or []
+        db.exec1(
+            "UPDATE scenes SET decors=? WHERE id=?",
+            (json.dumps(deja + [c for c in chemins if c not in deja], ensure_ascii=False),
+             scenes[n]["id"]),
+        )
+    db.journaliser(
+        f"Photos de décor jointes aux scènes {', '.join(str(n) for n in numeros)} : "
+        + ", ".join(Path(c).name for c in chemins),
+        projet_id,
+    )
+    return chemins
 
 
 def importer_media(
@@ -1674,6 +2046,35 @@ def _etat_element(
             "message": "",
             "tache_id": derniere["id"] if derniere else 0,
         }
+    if (derniere is not None and derniere["statut"] == "a_verifier" and genre == "video"
+            and any(v["id"] == derniere["id"]
+                    for v in runner.videos_en_calcul(derniere["fournisseur"]))):
+        # Envoyée, pas encore prête : ce n'est pas « à vérifier » par toi.
+        # L'application la relit seule ; aucun bouton à cliquer (27/11/2026 :
+        # la page affichait « À vérifier » et « Réessayer » pendant le calcul).
+        return {
+            "etat": "en_calcul",
+            "message": (
+                f"Envoyée à {derniere['fournisseur'].capitalize()} à "
+                f"{(derniere['lance_le'] or '')[11:16] or '?'}, dans sa file ou en calcul "
+                "chez lui. L'application suit sa page en continu "
+                "et range la vidéo ici dès qu'elle "
+                "est prête. Rien à faire, rien ne sera renvoyé. Dernière lecture : "
+                + (derniere["message"] or "").split(" Rien n'a été relancé")[0].strip()),
+            "tache_id": derniere["id"],
+        }
+    if (derniere is not None and derniere["statut"] in ("a_verifier", "echec")
+            and not derniere["envoye"]
+            and runner.etat_cible(projet_id, genre, cible_id)[0] == runner.A_FAIRE):
+        # Tentative arrêtée AVANT tout envoi, que la chaîne reprendra d'elle-même :
+        # l'afficher « échec » avec un bouton « Réessayer » faisait croire à un raté.
+        return {
+            "etat": "a_faire",
+            "message": "Une tentative s'est arrêtée avant tout envoi (rien n'est parti, rien "
+                       "n'a été dépensé). La chaîne la reprendra à son tour.",
+            "tache_id": 0,
+            "envoye": False,
+        }
     if derniere is not None and derniere["statut"] in ("a_verifier", "echec", "quota"):
         return {
             "etat": derniere["statut"],
@@ -1681,12 +2082,59 @@ def _etat_element(
             "tache_id": derniere["id"],
             # « Récupérer » n'a de sens que si un prompt est vraiment parti.
             "envoye": bool(derniere["envoye"]) and derniere["statut"] != "quota",
+            # Refus de contenu lu chez le fournisseur : rien à y récupérer.
+            "refus_contenu": bool(derniere["refus_contenu"]),
         }
     try:
         runner.controles_avant_lancement(projet_id, genre, cible_id)
     except runner.GenerationRefusee as exc:
         return {"etat": "bloque", "message": str(exc), "tache_id": 0}
     return {"etat": "a_faire", "message": "", "tache_id": 0}
+
+
+def rythme_video(restantes: int) -> dict:
+    """Combien de temps le moteur vidéo met par vidéo AUJOURD'HUI, et ce qu'il reste.
+
+    Mesuré sur les vidéos réellement obtenues depuis 24 h (de l'envoi au fichier
+    rangé, file d'attente du fournisseur comprise). Sans ce chiffre, une heure
+    d'attente chez Dreamina ressemblait à une panne de l'application.
+    """
+    from datetime import datetime, timedelta
+
+    depuis = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+    minutes = []
+    for t in db.q(
+        "SELECT lance_le, fini_le FROM taches WHERE cible_type='video' AND statut='termine'"
+        " AND fournisseur=? AND lance_le>? AND fini_le IS NOT NULL",
+        (reglages.fournisseur_video(), depuis),
+    ):
+        try:
+            ecart = datetime.fromisoformat(t["fini_le"]) - datetime.fromisoformat(t["lance_le"])
+        except (TypeError, ValueError):
+            continue
+        if ecart.total_seconds() > 0:
+            minutes.append(ecart.total_seconds() / 60)
+    if not minutes:
+        return {"mesures": 0, "restantes": restantes}
+    moyenne = sum(minutes) / len(minutes)
+    return {
+        "mesures": len(minutes),
+        "moyenne": round(moyenne),
+        "mini": round(min(minutes)),
+        "maxi": round(max(minutes)),
+        "restantes": restantes,
+        "heures_restantes": round(restantes * moyenne / 60, 1),
+    }
+
+
+def empreinte_page() -> str:
+    """Change dès qu'un gabarit ou un fichier statique de l'application change."""
+    from pathlib import Path as _Path
+
+    racine = _Path(__file__).resolve().parent
+    dates = [f.stat().st_mtime for dossier in ("templates", "static")
+             for f in (racine / dossier).glob("*") if f.is_file()]
+    return str(int(max(dates))) if dates else "0"
 
 
 def fil_production(projet_id: int) -> dict:
@@ -1740,7 +2188,7 @@ def fil_production(projet_id: int) -> dict:
             "cle": f"video-{s['id']}",
             "genre": "video",
             "id": s["id"],
-            "fournisseur": "grok",
+            "fournisseur": reglages.fournisseur_video(),
             "titre": f"Scène {s['numero']} — vidéo animée",
             "detail": "",
             "media": url_media(pr, s["video_path"]),
@@ -1749,6 +2197,15 @@ def fil_production(projet_id: int) -> dict:
             ),
             **_etat_element(projet_id, "video", s["id"], video_prete, actives),
         }
+        if video["etat"] in ("en_cours", "en_calcul"):
+            # Ce que le fournisseur affiche pour cette vidéo, relevé toutes les 5 s.
+            video["avancement"] = abase.avancement(video.get("tache_id"))
+        if video["etat"] in ("a_faire", "en_attente") and not video["message"]:
+            # Avant l'envoi : les mots de cette scène que le moteur a déjà mal dits.
+            video["message"] = diction.alerte(s)
+        if video["etat"] == "termine" and not video["message"]:
+            # Vidéo obtenue mais mal dite : l'avis du contrôle s'affiche dessous.
+            video["message"] = diction.constat(s)
         scenes.append(
             {
                 "id": s["id"],
@@ -1815,11 +2272,20 @@ def fil_production(projet_id: int) -> dict:
                 "fournisseur": t["fournisseur"],
                 "mode": t["mode"],
                 "lance_le": t["lance_le"],
+                # Ce que le fournisseur dit en ce moment (dernière ligne du
+                # journal de cette tâche) : « dans la file d'attente de Dreamina… »
+                "detail": (db.q1(
+                    "SELECT message FROM journal WHERE tache_id=? ORDER BY id DESC LIMIT 1",
+                    (t["id"],)) or {"message": ""})["message"],
             }
             for cle, t in actives.items()
         ],
         "journal": journal,
         "videos_pretes": len(pretes),
+        # La page se recharge seule quand l'application a été mise à jour : un
+        # onglet resté ouvert affichait encore l'ancienne version (« GROK »).
+        "empreinte_page": empreinte_page(),
+        "rythme": rythme_video(len([s for s in scenes if s["video"]["etat"] != "termine"])),
     }
 
 

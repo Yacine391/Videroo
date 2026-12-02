@@ -26,6 +26,11 @@ SITES = {
         "role": "Animation des scènes (Imagine Video)",
         "aide": "Connecte-toi avec le compte qui a accès à Imagine.",
     },
+    "dreamina": {
+        "nom": "Dreamina",
+        "role": "Animation des scènes (Seedance 2.0, en illimité seulement)",
+        "aide": "Connecte-toi avec le compte Dreamina (CapCut) qui a l'abonnement illimité.",
+    },
 }
 
 LIBELLES = {
@@ -223,7 +228,14 @@ def a_des_comptes(site: str, proprietaire: str | None = None) -> bool:
 # ---------------------------------------------------------------------------
 
 def assurer_comptes_par_defaut() -> None:
-    """Chaque site a au moins un compte, rattaché au profil historique."""
+    """Première installation : chaque site reçoit un compte sur le profil historique.
+
+    Seulement quand AUCUN compte n'existe encore. Le 26 novembre 2026, Yacine a
+    retiré tous ses comptes Grok (plus d'abonnement) : les recréer en silence
+    au démarrage aurait remis Grok dans la rotation, sur un profil vide.
+    """
+    if db.q1("SELECT id FROM comptes_ia LIMIT 1"):
+        return
     for site in SITES:
         if db.q1("SELECT id FROM comptes_ia WHERE site=?", (site,)):
             continue
@@ -414,7 +426,7 @@ def verifier_adresse_chat(adresse: str) -> str:
         raise ErreurCompte(
             "Cette adresse n'ouvre pas une conversation précise : ouvre la "
             "conversation elle-même et recopie l'adresse de la barre du "
-            "navigateur (elle contient « /c/… » ou « ?conversation=… »). "
+            "navigateur (elle contient « /c/… », « ?conversation=… » ou « ?chat=… »). "
             f"Reçu : « {adresse[:80]} »."
         )
     return adresse

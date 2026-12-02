@@ -19,7 +19,7 @@
   </div>
   {% if e.fichiers %}<p class="mono">Fichiers à joindre : {{ e.fichiers|join(', ') }}</p>
   {% elif genre != 'planche' %}<p class="mono">Aucun fichier disponible à joindre pour l'instant.</p>{% endif %}
-  {% if e.duree is defined and genre == 'video' %}<p class="mono">Durée à régler dans Grok : {{ e.duree }} s</p>{% endif %}
+  {% if e.duree is defined and genre == 'video' %}<p class="mono">Durée à régler dans {{ moteur_video() }} : {{ e.duree }} s</p>{% endif %}
   <div class="copiable">
     <button class="doux petit" type="button" onclick="copier('serie-{{ loop.index }}', this)">Copier</button>
     <textarea id="serie-{{ loop.index }}" class="grand" readonly>{{ e.prompt }}</textarea>

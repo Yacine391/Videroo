@@ -312,7 +312,10 @@ RE_PLANCHE_TITRE = re.compile(
     # Le séparateur est un vrai tiret de titre (« — », « – » ou « - » entre
     # espaces), jamais le trait d'union d'un mot : « Planche de référence 3D
     # semi-réaliste, format… » est un prompt, pas un titre (10 novembre 2026).
-    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*[^\w\s]*\s*(?:PROMPT\s+)?PLANCHE"
+    # « PLANCHES À JOINDRE — PERSONNES VISIBLES UNIQUEMENT : » est la liste des
+    # références d'un plan, pas le titre d'une planche (28 novembre 2026,
+    # épisode 5 : 16 faux personnages, et plus aucune planche jointe).
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*[^\w\s]*\s*(?:PROMPT\s+)?PLANCHE(?!S\s+[ÀA]\s+JOINDRE)"
     r"[^—–:]{0,40}?(?:\s+-\s+|\s*[—–]\s*)(.{1,80}?)\s*(?:\*\*)?\s*$",
     re.IGNORECASE,
 )
@@ -334,7 +337,12 @@ RE_REPLIQUE = re.compile(
     r"R[ÉE]PLIQUE\s+(\d+)\s*[—–-]\s*([^:(]+?)\s*(?:\(([^)]*)\))?\s*:\s*(.+)$",
     re.IGNORECASE,
 )
-RE_REPLIQUE_NOMMEE = re.compile(r"^([A-ZÀ-Ý][A-ZÀ-Ý' .-]{1,30})\s*[—–:-]\s*«\s*(.+?)\s*»\s*$")
+# « MEHDI [AU TÉLÉPHONE, HORS CHAMP] — « Fais pas traîner. » » : l'indication entre
+# crochets ne fait pas partie du nom. Sans elle dans le motif, la réplique d'une
+# voix au téléphone n'était pas lue du tout (27/11/2026) : le contrôle de diction
+# aurait pris ses mots pour des mots « en trop ».
+RE_REPLIQUE_NOMMEE = re.compile(
+    r"^([A-ZÀ-Ý][A-ZÀ-Ý'’ .-]{1,30}?)\s*(?:\[([^\]]*)\])?\s*[—–:-]\s*«\s*(.+?)\s*»\s*$")
 RE_FIN_PACK = re.compile(
     r"^\s*(?:\*\*)?\s*(?:[^\w\s]*\s*)?(SCRIPT COMPLET|TEST DU PETIT COUSIN|"
     r"TABLEAU DE SCRIPT|Chaque scène a été livrée)",
@@ -386,6 +394,10 @@ def _entre_guillemets(valeur: str) -> str:
     return m.group(1) if m else valeur
 
 
+#: Première ligne « <Série> — Épisode 13 : « Titre » » (le nom de série d'abord).
+RE_TITRE_EPISODE = re.compile(r"^[^:\n]{0,60}\b[ÉE]PISODE\s+\d+\b", re.IGNORECASE)
+
+
 def _titre_par_defaut(texte: str) -> str:
     """Titre repris de la premiere ligne, seulement si ça en a vraiment l'air.
 
@@ -400,6 +412,13 @@ def _titre_par_defaut(texte: str) -> str:
         examinees += 1
         if examinees > 5:
             return ""
+        if (examinees == 1 and RE_TITRE_EPISODE.match(propre) and len(propre) <= 120
+                and not propre.endswith(".")):
+            # « SECRET PETS — ÉPISODE 13 : « LA TACHE BLEUE » » : le deux-points
+            # n'est pas celui d'une étiquette. Écarté, le projet gardait le titre
+            # de l'épisode précédent (20 novembre 2026, épisode 13 sous le nom
+            # « Épisode 12 · Le dernier vote »).
+            return propre
         if ":" in propre:
             continue
         if RE_SCENE_TITRE.match(ligne) or RE_PLANCHE_TITRE.match(ligne):
@@ -889,10 +908,18 @@ def _extraire_scene(numero: int, titre_brut: str, corps: str, res: ResultatImpor
 def _decouper_refs(refs_brut: str) -> list[dict[str, str]]:
     if not refs_brut:
         return []
+    # « - Inaya : /dossier/planche-inaya.png » : une liste à puces, un personnage
+    # par ligne, suivi du chemin de sa planche (28 novembre 2026, épisodes 4 et 5).
+    puces = [l for l in refs_brut.splitlines() if re.match(r"^\s*[-•*]\s+\S", l)]
+    if puces:
+        refs_brut = ", ".join(
+            re.sub(r"^\s*[-•*]\s+", "", l).split(":")[0].strip() for l in puces
+        )
     # « NAVETINA. Les deux camarades secondaires sont décrits dans le prompt » :
     # la liste s'arrête à la première phrase, le reste est un commentaire.
     refs_brut = re.split(r"\.\s+(?=[A-ZÀ-Ý])", refs_brut, maxsplit=1)[0]
-    morceaux = re.split(r"[,;·]| et ", refs_brut)
+    # « Nesrine puis Nour », « Nour et/ou Nesrine » : deux personnages aussi.
+    morceaux = re.split(r"[,;·]|\s+et/ou\s+|\s+puis\s+|\s+ou\s+| et ", refs_brut)
     sortie: list[dict[str, str]] = []
     for m in morceaux:
         nom = m.strip().strip(".").strip()
@@ -914,6 +941,11 @@ def _decouper_refs(refs_brut: str) -> list[dict[str, str]]:
         if mc:
             code = mc.group(1).upper()
             nom = mc.group(2).strip() or code
+        # « Inaya et Rayan, une seule occurrence de chacun » : une consigne en
+        # minuscules de plusieurs mots n'est pas un personnage (27/11/2026 : elle
+        # créait un troisième personnage « UNE SEULE OCCURRENCE DE CHACUN »).
+        if not code and nom[:1].islower() and " " in nom:
+            continue
         if nom or code:
             sortie.append({"nom": nom, "etat": etat, "code": code})
     return sortie
@@ -945,9 +977,35 @@ def _extraire_dialogues(prompt_video: str) -> list[dict[str, Any]]:
             m = RE_REPLIQUE_NOMMEE.match(ligne.strip())
             if m:
                 dialogues.append({"numero": len(dialogues) + 1, "etiquette": m.group(1).strip(),
-                                  "indice": "", "texte": m.group(2).strip()})
+                                  "indice": (m.group(2) or "").strip(),
+                                  "texte": m.group(3).strip()})
     dialogues.sort(key=lambda d: d["numero"])
     return dialogues
+
+
+#: Un personnage présent seulement par écrit ou par la voix, pas dans l'image.
+RE_HORS_IMAGE = re.compile(
+    r"\b(?:UNIQUEMENT|SEULEMENT|QUE PAR)\b.*\b(?:MESSAGES?|CAPTURES?|TEXTES?|ECRITS?|"
+    r"ECRITES?|VOIX|TELEPHONE|EXPEDITRICE|EXPEDITEUR)\b"
+    r"|\b(?:VOIX|MESSAGES?)\s+(?:UNIQUEMENT|SEULEMENT)\b"
+    r"|\bPAR\s+(?:MESSAGES?|SMS|ECRIT|TEXTOS?)\b"
+)
+
+
+#: « l'une en contrechamp de l'autre » : renvoie aux personnages déjà nommés.
+RE_RENVOI = re.compile(r"\bL['’]\s*(?:UNE?|AUTRE)\b")
+
+
+def _nom_en_tete(cle: str, index: dict[str, dict[str, Any]]):
+    """« NOUR SEULE », « NOUR (PRINCIPALEMENT) » → Nour : le nom, puis une précision.
+
+    Le nom connu le plus long gagne, en mot entier : « AMINE » ne désigne pas
+    « L'EX D'AMINE », et « NOURA » n'est pas « NOUR ».
+    """
+    for nom in sorted((k for k in index if "|" not in k), key=len, reverse=True):
+        if re.match(re.escape(nom) + r"(?![\w'’])", cle):
+            return index[nom]
+    return None
 
 
 def _lier_refs(res: ResultatImport) -> None:
@@ -959,16 +1017,30 @@ def _lier_refs(res: ResultatImport) -> None:
 
     par_code = {p["code"].upper(): p for p in res.personnages}
     for scene in res.scenes:
+        if "refs_noms" not in scene:
+            # Plan lu par un format qui lie ses personnages par code (chronique,
+            # bébé) : rien à rapprocher par nom, et ses codes restent tels quels.
+            continue
         codes: list[str] = []
         for ref in scene["refs_noms"]:
             cle = _sans_accents(ref["nom"]).upper()
+            if not ref.get("code") and RE_HORS_IMAGE.search(cle):
+                # « Nesrine visible uniquement comme expéditrice sur capture » :
+                # son nom est sur un écran, elle n'est pas dans l'image.
+                continue
             perso = (
                 par_code.get((ref.get("code") or "").upper())
                 or index.get(f"{cle}|{ref['etat']}")
                 or index.get(cle)
+                or _nom_en_tete(cle, index)
             )
             if perso:
-                codes.append(perso["code"])
+                if perso["code"] not in codes:
+                    codes.append(perso["code"])
+            elif not ref.get("code") and RE_RENVOI.search(cle):
+                # « l’une en contrechamp de l’autre » : une remarque sur les
+                # personnages déjà listés, pas un personnage de plus.
+                continue
             else:
                 etiquette = " ".join(x for x in (ref.get("code"), ref["nom"]) if x)
                 res.avertir(

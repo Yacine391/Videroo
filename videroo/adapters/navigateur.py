@@ -394,6 +394,27 @@ class SessionNavigateur:
             self._pw = sync_playwright().start()
         return self._pw
 
+    def _reprendre_aux_autres_sessions(self, profil: str) -> None:
+        """Une AUTRE session de l'application tient ce profil : elle le rend.
+
+        20 novembre 2026 : le lancement de la chaîne ouvre la session principale
+        sur le profil « principal » pour vérifier le navigateur, et la garde.
+        Or « principal » est aussi le profil du compte Grok « Yacine 92i ». À la
+        bascule vers ce compte, la session Grok a lancé Chrome par-dessus un
+        profil déjà tenu : « browser has been closed », chaîne en pause. Deux
+        Chrome ne partagent jamais un dossier de profil ; une session au repos
+        le rend, une session occupée n'est pas dérangée.
+        """
+        for autre in sessions_ouvertes().values():
+            if autre is self or profil not in autre._contextes:
+                continue
+            if autre.occupe:
+                raise NavigateurIndisponible(
+                    f"Le profil « {profil} » est déjà utilisé par une autre génération "
+                    "en cours. Rien n'a été envoyé : réessaie quand elle est finie."
+                )
+            autre.fermer(profil)
+
     def _ouvrir(self, affichage: str | None = None, profil: str | None = None) -> None:
         from .. import reglages
 
@@ -421,6 +442,7 @@ class SessionNavigateur:
         # Fermer le dernier profil arrête aussi Playwright : on le relance.
         self._demarrer_playwright()
 
+        self._reprendre_aux_autres_sessions(profil)
         dossier = config.chemin_profil(profil)
         dossier.mkdir(parents=True, exist_ok=True)
         # Arrivee ici, aucune session ne tient ce profil : un Chrome qui le tient
@@ -552,7 +574,7 @@ class SessionNavigateur:
     def ouvrir(self, affichage: str | None = None, profil: str | None = None) -> None:
         self.executer(self._ouvrir, affichage, profil)
 
-    def _page(self, cle: str, url: str, profil: str | None = None):
+    def _page(self, cle: str, url: str, profil: str | None = None, recharger: bool = False):
         """Rend une page VIVANTE, ou rouvre le navigateur une fois.
 
         Le contexte a pu etre ferme de l'exterieur : menage trop large, Chrome
@@ -565,7 +587,7 @@ class SessionNavigateur:
 
         profil = profil or config.PROFIL_PRINCIPAL
         try:
-            return self._page_vivante(cle, url, profil)
+            return self._page_vivante(cle, url, profil, recharger)
         except Exception as exc:
             if not _contexte_ferme(exc):
                 raise
@@ -575,10 +597,16 @@ class SessionNavigateur:
             )
             self._oublier_profil(profil)
             self._ouvrir(reglages.affichage_navigateur(), profil)
-            return self._page_vivante(cle, url, profil)
+            return self._page_vivante(cle, url, profil, recharger)
 
-    def _page_vivante(self, cle: str, url: str, profil: str):
-        """Une seule tentative. Toute mort du navigateur remonte a l'appelant."""
+    def _page_vivante(self, cle: str, url: str, profil: str, recharger: bool = False):
+        """Une seule tentative. Toute mort du navigateur remonte a l'appelant.
+
+        `recharger` : un onglet déjà ouvert sur la bonne adresse est relu. Le
+        1er décembre 2026, l'onglet Grok avait perdu le fil en direct et
+        affichait « Travaille depuis 112 min » alors que la vidéo était prête
+        depuis deux heures : sans rechargement, on relisait cet onglet figé.
+        """
         from .. import reglages
 
         if profil not in self._contextes:
@@ -595,6 +623,8 @@ class SessionNavigateur:
             # /c/<conversation> doit bien rouvrir un NOUVEAU chat.
             if url and (page.url or "").rstrip("/") != url.rstrip("/"):
                 page.goto(url, wait_until="domcontentloaded", timeout=90000)
+            elif recharger:
+                page.reload(wait_until="domcontentloaded", timeout=90000)
             return page
         page = self._contextes[profil].new_page()
         page.set_default_timeout(45000)
@@ -613,14 +643,14 @@ class SessionNavigateur:
             self._pages.pop(identifiant, None)
         self._contextes.pop(profil, None)
 
-    def page(self, cle: str, url: str, profil: str | None = None):
+    def page(self, cle: str, url: str, profil: str | None = None, recharger: bool = False):
         """À n'appeler que depuis le thread navigateur (donc depuis un adaptateur)."""
         if threading.current_thread() is not self._thread:
             raise RuntimeError(
                 "page() doit être appelée depuis le thread navigateur : "
                 "passe par session().executer(...)."
             )
-        return self._page(cle, url, profil)
+        return self._page(cle, url, profil, recharger)
 
     def _fermer(self, profil: str | None = None) -> None:
         cibles = [profil] if profil else list(self._contextes)
@@ -1115,7 +1145,46 @@ def octets_de_image(page, src: str) -> bytes:
     return reponse.body()
 
 
-def envoyer(page, selecteurs_zone: list[str], selecteurs_bouton: list[str]) -> tuple[bool, str]:
+_JS_PIECES_SAISIE = r"""(args) => {
+  const [selecteurs, retirer] = args;
+  let zone = null;
+  for (const s of selecteurs) { try { zone = document.querySelector(s); } catch (e) {} if (zone) break; }
+  if (!zone) return {pieces: [], retirees: 0};
+  let boite = zone.closest('form');
+  if (!boite) { boite = zone; for (let i = 0; i < 6 && boite.parentElement; i++) boite = boite.parentElement; }
+  const pieces = () => [...boite.querySelectorAll('img')]
+      .map(i => i.alt || '').filter(a => /\.(jpe?g|png|webp|gif)$/i.test(a) || /pi[eè]ce jointe|attachment/i.test(a));
+  let retirees = 0;
+  if (retirer) {
+    for (const b of [...boite.querySelectorAll('button')]) {
+      const nom = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
+      if (/supprimer|retirer|enlever|remove|delete/i.test(nom)) { b.click(); retirees++; }
+    }
+  }
+  return {pieces: pieces(), retirees};
+}"""
+
+
+def pieces_dans_la_saisie(page, selecteurs_zone: list[str], retirer: bool = False) -> list[str]:
+    """Les fichiers déjà déposés dans la zone de saisie (et qui partiraient avec le prompt).
+
+    26 novembre 2026 : trois essais ratés avaient chacun déposé leurs planches
+    sans rien envoyer ; dix images attendaient dans la zone, prêtes à partir avec
+    le prompt suivant. `retirer` clique leurs boutons de suppression d'abord.
+    """
+    try:
+        etat = page.evaluate(_JS_PIECES_SAISIE, [list(selecteurs_zone or []), bool(retirer)])
+        if retirer and etat.get("retirees"):
+            page.wait_for_timeout(800)
+            etat = page.evaluate(_JS_PIECES_SAISIE, [list(selecteurs_zone or []), False])
+        return list(etat.get("pieces") or [])
+    except Exception:
+        return []
+
+
+def envoyer(
+    page, selecteurs_zone: list[str], selecteurs_bouton: list[str], longueur: int = 0
+) -> tuple[bool, str]:
     """Envoie le message ET vérifie qu'il est bien parti.
 
     Un clic sur le bouton ne suffit pas : il peut tomber à côté, ou le bouton
@@ -1123,11 +1192,14 @@ def envoyer(page, selecteurs_zone: list[str], selecteurs_bouton: list[str]) -> t
     vider, et à défaut on tente la touche Entrée. Sans confirmation, on préfère
     le dire plutôt que d'attendre une image qui ne viendra jamais.
     """
+    # Un prompt de 5 000 caractères met plus de 8 s à quitter la zone : le 26
+    # novembre 2026, l'image 1 est partie, mais a été déclarée « non envoyée ».
+    patience = 8 + min(30, longueur // 400)
     bouton = premier_visible(page, selecteurs_bouton, timeout=8000)
     if bouton is not None:
         try:
             bouton.click()
-            if _attendre_vidage(page, selecteurs_zone, 8):
+            if _attendre_vidage(page, selecteurs_zone, patience):
                 return True, "bouton d'envoi"
         except Exception:
             pass

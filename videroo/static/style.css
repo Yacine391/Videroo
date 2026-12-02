@@ -272,3 +272,10 @@ html{scroll-padding-top:116px}
 @media (max-width: 400px){
   .grille-planches{grid-template-columns:1fr}
 }
+
+/* L'attribut « hidden » doit toujours gagner : .etiquette{display:inline-block}
+   le neutralisait, et « pas encore validée » restait affiché sur des scènes validées. */
+[hidden]{display:none !important}
+.source.dreamina{background:#10283a;color:#9fd0f5}
+.patiente.avance{flex-direction:column;align-items:stretch;gap:8px;width:70%}
+.patiente.avance strong{color:var(--texte,#e8ecf3);font-size:15px}

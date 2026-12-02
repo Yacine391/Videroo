@@ -1,19 +1,24 @@
 """Automatisation de Grok (Imagine Vidéo) selon la methode de l'utilisateur.
 
 Methode appliquee :
-  1. un chat dédié ou le prompt de règles est installe UNE SEULE FOIS ;
+  1. un seul chat : celui du dossier « Video » de Grok, ou tu as pose tes
+     regles toi-meme. Son adresse est celle du compte (Admin > Mes comptes) ;
+     sans elle, rien ne part (decision du 30 novembre 2026) ;
   2. a chaque nouvelle serie : « Nouvelle serie "<nom>" : <prompt vidéo> »
-     accompagne de l'image de départ de la scène ; pour la partie 2 et les
-     suivantes, la serie existe deja : « "<nom>" - Épisode N : » a la place ;
+     accompagne de l'image de départ de la scène — en tete du premier prompt,
+     jamais dans un message a part ; pour une serie que ce chat connait deja :
+     « "<nom>" - Épisode N : » a la place ;
   3. ensuite, serie + episode + scène sont rappeles a chaque message ;
   4. une seule génération par scène, jamais de clic sur Régénérer.
 """
 from __future__ import annotations
 
+import dataclasses
+import json
 import time
 from pathlib import Path
 
-from .. import config, db, media, reglages, ressources
+from .. import config, db, media, reglages
 from ..adresses import _cle as _cle_adresse, est_une_conversation, meme_conversation
 from . import base, navigateur, selecteurs
 
@@ -23,11 +28,24 @@ def annonce_de_partie(ctx: base.ContexteTache) -> str:
 
     La partie 1 cree la serie. Les suivantes la continuent : dire « Nouvelle
     serie » ferait repartir Grok sur Episode 1, a cote des videos deja faites.
+
+    Sauf si CE chat n'a jamais recu la serie (compte Grok neuf en cours de
+    route, le 30 novembre 2026 : partie 11 dans un chat vierge). La, c'est bien
+    une nouvelle serie pour lui, et on lui donne aussi le numero d'episode.
     """
     serie = ctx.serie or "serie_sans_nom"
     if (ctx.episode or 1) > 1:
+        if ctx.extras.get("serie_inconnue_ici"):
+            return f'Nouvelle série "{serie}" - Épisode {ctx.episode} :'
         return f'"{serie}" - Épisode {ctx.episode} :'
     return f'Nouvelle série "{serie}" :'
+
+
+def annonces_possibles(ctx: base.ContexteTache) -> list[str]:
+    """Les deux formes que l'annonce de cette partie a pu prendre, pour la retrouver."""
+    connue = dataclasses.replace(ctx, extras={**ctx.extras, "serie_inconnue_ici": False})
+    neuve = dataclasses.replace(ctx, extras={**ctx.extras, "serie_inconnue_ici": True})
+    return list(dict.fromkeys([annonce_de_partie(connue), annonce_de_partie(neuve)]))
 
 
 def _page_fermee(page) -> bool:
@@ -52,6 +70,27 @@ def _cle_serie_du_chat(adresse: str) -> str:
     """Clé de réglage : quelle série ce chat Grok a reçue en dernier."""
     hote, chemin, parametres = _cle_adresse(adresse)
     return "grok_derniere_serie:" + hote + chemin + "?" + "&".join(f"{n}={v}" for n, v in parametres)
+
+
+def _cle_series_du_chat(adresse: str) -> str:
+    """Clé de réglage : toutes les séries que ce chat Grok a déjà reçues."""
+    return _cle_serie_du_chat(adresse).replace(
+        "grok_derniere_serie:", "grok_series_connues:", 1)
+
+
+def series_connues(adresse: str) -> list[str]:
+    try:
+        connues = json.loads(db.reglage(_cle_series_du_chat(adresse)) or "[]")
+    except ValueError:
+        return []
+    return [str(c) for c in connues] if isinstance(connues, list) else []
+
+
+def retenir_serie(adresse: str, serie: str) -> None:
+    connues = series_connues(adresse)
+    if serie and serie not in connues:
+        db.definir_reglage(
+            _cle_series_du_chat(adresse), json.dumps(connues + [serie], ensure_ascii=False))
 
 
 def message_scene(ctx: base.ContexteTache, premiere_de_serie: bool, reprise: bool = False) -> str:
@@ -82,6 +121,10 @@ def message_scene(ctx: base.ContexteTache, premiere_de_serie: bool, reprise: boo
         "prompt en anglais pour la génération. Voix françaises, aucun mot anglais "
         "prononcé."
     )
+    # Reprise après une diction ratée : la consigne renforcée part avec le prompt.
+    consigne = (ctx.extras.get("consigne_diction") or "").strip()
+    if consigne:
+        rappel += f"\n{consigne}"
     return f"{entete}\n\n{ctx.prompt}\n\n{rappel}"
 
 
@@ -122,13 +165,25 @@ def adresse_du_chat(page, secondes: float = 15) -> str:
 
 class AdaptateurGrok(base.Adaptateur):
     nom = "grok-auto"
+    SUIT_ENVOI = True
 
     def generer(self, ctx: base.ContexteTache) -> base.ResultatGeneration:
         sel = selecteurs.charger()["grok"]
         # Le chat dédié du compte d'abord : chez toi, c'est la conversation du
         # projet « Video » de Grok, la seule qui sache animer une image.
         chat_dedie = (ctx.chat_compte or "").strip()
-        url = chat_dedie or ctx.url_chat or reglages.lire("url_grok") or sel["url"]
+        url = chat_dedie
+
+        if not chat_dedie:
+            return base.ResultatGeneration(
+                base.INTERVENTION,
+                f"Le compte Grok « {ctx.compte_libelle} » n'a pas l'adresse de son chat "
+                "du dossier « Video ». Rien n'a été envoyé : l'outil ne travaille que "
+                "dans ce chat-là, jamais dans un chat neuf.",
+                instruction="Ouvre ce chat dans Grok, copie son adresse et colle-la dans "
+                "Admin > Mes comptes (« adresse du chat dédié de ce compte »), puis "
+                "clique sur Reprendre.",
+            )
 
         if not ctx.serie:
             return base.ResultatGeneration(
@@ -139,7 +194,10 @@ class AdaptateurGrok(base.Adaptateur):
             )
 
         try:
-            page = navigateur.session().page("grok", url, ctx.profil)
+            # Onglet relu avant tout : un onglet resté ouvert a pu perdre le fil
+            # en direct et afficher pour toujours « Travaille depuis… » (projet
+            # 62, 1er décembre 2026). Lire ne renvoie rien à Grok.
+            page = navigateur.session().page("grok", url, ctx.profil, recharger=True)
         except Exception as exc:
             quoi, action = navigateur.raison_navigateur(exc)
             return base.ResultatGeneration(
@@ -198,83 +256,18 @@ class AdaptateurGrok(base.Adaptateur):
         if projet is None:
             return base.ResultatGeneration(base.ECHEC, "Projet introuvable.")
 
-        # Etape 1 : installer le prompt de regles une seule fois PAR CHAT. Un chat
-        # appartient a un profil Chrome : change de compte Grok et le chat des
-        # regles n'existe plus. Sans adresse de conversation retenue non plus, on
-        # repart forcement d'un chat neuf. Dans ces deux cas les regles ne sont
-        # pas la, quoi qu'en dise la case : on les reinstalle (un message texte,
-        # aucune video, donc aucun quota video consomme).
-        profil_des_regles = projet["grok_profil_regles"] or ""
-        deja_la = bool(chat_dedie) or regles_presentes(projet, ctx.profil)
-        if chat_dedie:
-            ctx.journaliser(
-                f"Chat dédié de « {ctx.compte_libelle} » : les règles y sont déjà, "
-                "posées de ta main. Aucun prompt de règles renvoyé."
-            )
-        if not deja_la:
-            if projet["grok_regles_installees"] and not est_une_conversation(
-                projet["grok_chat_url"] or ""
-            ):
-                ctx.journaliser(
-                    "Règles notées comme installées, mais aucune adresse de "
-                    "conversation n'avait été retenue : on repart d'un chat neuf et "
-                    "on les réinstalle (un message texte, aucune vidéo)."
-                )
-            elif projet["grok_regles_installees"]:
-                ctx.journaliser(
-                    f"Les règles sont dans le chat du profil « {profil_des_regles} », "
-                    f"pas dans « {ctx.profil} » : réinstallation ici "
-                    "(un message texte, aucune vidéo)."
-                )
-            texte = ressources.regles_grok()
-            navigateur.fermer_surcouches(page)
-            saisi, pourquoi = navigateur.saisir(page, sel.get("zone_saisie", []), texte)
-            if not saisi:
-                return base.ResultatGeneration(
-                    base.INTERVENTION,
-                    f"Règles non saisies dans Grok, rien n'a été envoyé : {pourquoi}.",
-                    instruction="Colle toi-même le prompt de règles (onglet Générations > "
-                    "« Copier le prompt de règles Grok ») dans un nouveau chat, puis coche "
-                    "« Règles installees ».",
-                    url=page.url,
-                )
-            parti, _ = navigateur.envoyer(
-                page, sel.get("zone_saisie", []), sel.get("bouton_envoyer", [])
-            )
-            if not parti:
-                return base.ResultatGeneration(
-                    base.INTERVENTION,
-                    "Les règles sont saisies dans Grok mais ne sont pas parties.",
-                    instruction="Envoie le message toi-même, puis coche « Règles installées ».",
-                    url=page.url,
-                )
-            adresse = adresse_du_chat(page)
-            db.exec1(
-                "UPDATE projets SET grok_regles_installees=1, grok_profil_regles=?,"
-                " grok_serie_annoncee=0 WHERE id=?",
-                (ctx.profil, ctx.projet_id),
-            )
-            if adresse:
-                db.exec1(
-                    "UPDATE projets SET grok_chat_url=? WHERE id=?",
-                    (adresse, ctx.projet_id),
-                )
-                ctx.journaliser(
-                    f"Prompt de règles installé dans le chat Grok {adresse} "
-                    "(aucune vidéo générée)."
-                )
-            else:
-                ctx.journaliser(
-                    "Prompt de règles envoyé (aucune vidéo générée), mais Grok n'a pas "
-                    "donné d'adresse de conversation : rien n'est retenu plutôt qu'une "
-                    "adresse fausse. La prochaine scène réinstallera les règles."
-                )
-            time.sleep(12)
+        # Les règles ne sont jamais renvoyées : elles sont dans ce chat, posées
+        # de ta main, et l'outil ne travaille nulle part ailleurs.
+        ctx.journaliser(
+            f"Chat du dossier « Video » de « {ctx.compte_libelle} » : les règles y "
+            "sont déjà, posées de ta main. Aucun prompt de règles renvoyé."
+        )
 
         # « Nouvelle série "<nom>" : » doit être dit dans CHAQUE conversation qui
         # ignore encore cette série : un chat ne sait rien de ce qui a été annoncé
         # dans un autre, et un compte de secours ouvre forcément un autre chat.
         premiere = not meme_conversation(projet["grok_serie_annoncee_url"] or "", page.url)
+        ctx.extras["serie_inconnue_ici"] = ctx.serie not in series_connues(page.url)
         if premiere:
             ctx.journaliser(
                 "Cette conversation n'a pas encore reçu cette partie : le message "
@@ -459,6 +452,7 @@ class AdaptateurGrok(base.Adaptateur):
         ctx.extras["envoye_le"] = db.maintenant()
         ctx.extras["message_envoye"] = texte
         db.definir_reglage(cle_chat, serie_ici)
+        retenir_serie(adresse_de_depart, ctx.serie)
         ctx.journaliser(f"Prompt vidéo envoyé à Grok ({comment}).")
         if premiere:
             db.exec1(
@@ -466,15 +460,8 @@ class AdaptateurGrok(base.Adaptateur):
                 " WHERE id=?",
                 (page.url, ctx.projet_id),
             )
-            # Un chat dédié appartient au compte, pas au projet : l'écrire ici
-            # ferait suivre ce chat à une autre histoire.
-            if not chat_dedie:
-                adresse = adresse_du_chat(page)
-                if adresse:
-                    db.exec1(
-                        "UPDATE projets SET grok_chat_url=? WHERE id=?",
-                        (adresse, ctx.projet_id),
-                    )
+            # Le chat appartient au compte, pas au projet : rien n'est écrit
+            # dans le projet, sinon ce chat suivrait une autre histoire.
         ctx.journaliser(
             f"Prompt vidéo envoyé a Grok ({annonce_de_partie(ctx) if premiere else 'série en cours'}). "
             "UNE SEULE génération demandée, aucun clic sur Régénérer."
@@ -505,6 +492,21 @@ class AdaptateurGrok(base.Adaptateur):
             )
             if resultat is not None:
                 break
+        if attente == "moderation":
+            # Refus de contenu : changer de compte pour le contourner serait
+            # tricher, et renvoyer le même prompt risque le même refus. Rien
+            # n'est relancé : c'est à toi de décider (prompt, image, ou passer).
+            return base.ResultatGeneration(
+                base.ECHEC,
+                f"Grok a refusé cette scène (modération) : « {ctx.extras.get('moderation')} » "
+                "Aucune vidéo n'a été produite, il n'y a rien à récupérer, et rien "
+                "n'a été relancé.",
+                instruction="Renvoyer le même prompt risque fort le même refus. Adapte "
+                "le prompt vidéo (ou l'image de départ) de cette scène dans l'onglet Scènes, puis "
+                "clique « Réessayer » — ou importe une vidéo faite à la main.",
+                refus_contenu=True,
+                url=page.url,
+            )
         if attente != "video" and ctx.extras.get("doute"):
             chemin, autre = ctx.extras["doute"]
             return base.ResultatGeneration(
@@ -599,17 +601,13 @@ class AdaptateurGrok(base.Adaptateur):
         """
         import re as _re
 
-        avant = ctx.extras.get("occurrences_avant") if ctx is not None else None
-        if avant is not None and self._occurrences(page, marqueur) <= avant:
-            return ""  # notre message n'est pas encore affiché
-        if self._videos_de_la_reponse(page, marqueur):
-            return ""
-        apres = self._texte_apres_notre_message(page, marqueur)
-        if apres and ctx is not None:
-            # Ce qui suit la 1re ligne de notre message contient encore la SUITE
-            # de ce message : une réplique de la scène n'est pas un refus.
-            apres = navigateur.sans_notre_message(apres, ctx.extras.get("message_envoye", ""))
-        if apres:
+        apres = self._reponse_sans_video(page, marqueur, ctx)
+        if apres is None:
+            return ""  # notre message pas encore affiché, ou une vidéo est là
+        if apres and not navigateur.present(page, sel.get("signes_travail", []), timeout=500):
+            # Grok a fini d'écrire : une phrase à moitié rédigée ne décide de
+            # rien (une bascule de compte sur un faux refus ferait payer deux
+            # fois la scène).
             # Les motifs de refus, puis les anciens signes « page entière » —
             # qui ne valent plus que dans la réponse à NOTRE message.
             motifs = list(sel.get("refus_quota", [])) + [
@@ -628,6 +626,38 @@ class AdaptateurGrok(base.Adaptateur):
             if declare and not travaille:
                 return "Tu as déclaré ce compte à court pendant l'attente, et Grok ne travaille pas."
         return ""
+
+    def _reponse_sans_video(self, page, marqueur: str, ctx) -> str | None:
+        """Le texte de la réponse de Grok à NOTRE message, privé de ce message —
+        ou None si ce message n'est pas encore affiché, ou si la réponse contient
+        déjà une vidéo (une vidéo prime toujours sur tout refus)."""
+        avant = ctx.extras.get("occurrences_avant") if ctx is not None else None
+        if avant is not None and self._occurrences(page, marqueur) <= avant:
+            return None  # notre message n'est pas encore affiché
+        if self._videos_de_la_reponse(page, marqueur):
+            return None
+        apres = self._texte_apres_notre_message(page, marqueur)
+        if apres and ctx is not None:
+            # Ce qui suit la 1re ligne de notre message contient encore la SUITE
+            # de ce message : une réplique de la scène n'est pas un refus.
+            apres = navigateur.sans_notre_message(apres, ctx.extras.get("message_envoye", ""))
+        return apres or ""
+
+    def _moderation_dans_la_reponse(self, page, sel, marqueur: str, ctx) -> str:
+        """Le refus de modération écrit par Grok sous NOTRE message, cité, ou "".
+
+        Le 19 novembre 2026, la scène 5 de l'épisode 9 a reçu « Blocage
+        modération — […] refusée par le filtre de contenu » : aucune vidéo ne
+        viendrait, et Videroo a attendu 900 s avant de dire « regarde la page ».
+        On ne conclut que si Grok a fini de travailler : tant qu'il réfléchit,
+        sa réponse n'est pas écrite.
+        """
+        if navigateur.present(page, sel.get("signes_travail", []), timeout=500):
+            return ""
+        apres = self._reponse_sans_video(page, marqueur, ctx)
+        if not apres:
+            return ""
+        return navigateur.citer_refus(apres, sel.get("refus_moderation", []))
 
     def _attendre_que_grok_ait_fini(self, page, sel, ctx) -> None:
         """Attend que Grok ne travaille plus avant de relever les vidéos présentes.
@@ -780,7 +810,10 @@ class AdaptateurGrok(base.Adaptateur):
                 instruction="Colle l'adresse du chat dédié dans Admin > Mes comptes.",
             )
         try:
-            page = navigateur.session().page("grok", chat, ctx.profil)
+            # Relire, jamais lire l'onglet tel qu'il est resté : le 1er décembre
+            # 2026, « Récupérer » a pris la vidéo de la scène 6 sur un onglet
+            # figé, alors que celle de la scène 7 était prête chez Grok.
+            page = navigateur.session().page("grok", chat, ctx.profil, recharger=True)
         except Exception as exc:
             quoi, action = navigateur.raison_navigateur(exc)
             return base.ResultatGeneration(
@@ -798,7 +831,7 @@ class AdaptateurGrok(base.Adaptateur):
                 url=page.url,
             )
 
-        self._videos_au_depart(page, sel, ctx, attente_max=20)
+        self._videos_au_depart(page, sel, ctx, attente_max=45)
         ordonnees = self._videos_ordonnees(page, sel)
         directes = [a for a in ordonnees if not a.startswith(("blob:", "data:"))]
         if not directes:
@@ -823,10 +856,11 @@ class AdaptateurGrok(base.Adaptateur):
             # D'abord la vidéo que l'agent a mise dans sa réponse au message de
             # cette scène : c'est celle que tu vois dans le chat.
             numero = ctx.extras.get("scene_numero")
+            sans_video: list[str] = []
             for marqueur in (
                 f"Épisode {ctx.episode} — scène {numero} :",
                 f"il me manque la scène {numero}.",
-                annonce_de_partie(ctx) if numero == 1 else "",
+                *(annonces_possibles(ctx) if numero == 1 else []),
             ):
                 reponse = self._videos_de_la_reponse(page, marqueur) if marqueur else None
                 if reponse:
@@ -834,6 +868,16 @@ class AdaptateurGrok(base.Adaptateur):
                     if trouvees:
                         directes, de_la_reponse = trouvees, True
                     break
+                if reponse is not None:
+                    sans_video.append(marqueur)
+            if not de_la_reponse and sans_video:
+                # Notre message est là, sans vidéo dessous. Le 19 novembre 2026,
+                # la réponse à la scène 5 était un refus de modération, et
+                # « Récupérer » a ramené la vidéo de la scène 4 — la plus proche
+                # en image. Quand Grok a refusé, il n'y a rien à prendre ailleurs.
+                refus = self._refus_lu_a_la_recuperation(page, sel, sans_video[0], ctx)
+                if refus is not None:
+                    return refus
         # Une seule vidéo dans la réponse à ce message : c'est elle, sans débat.
         unique = de_la_reponse and len(directes) == 1
         choisie = (
@@ -873,6 +917,43 @@ class AdaptateurGrok(base.Adaptateur):
             chemin=str(ctx.chemin_sortie),
             url=page.url,
         )
+
+    def _refus_lu_a_la_recuperation(
+        self, page, sel, marqueur: str, ctx: base.ContexteTache
+    ) -> base.ResultatGeneration | None:
+        """Le refus écrit par Grok sous notre message (limite ou modération), ou None."""
+        extras = {
+            **ctx.extras,
+            # Pour retirer de la lecture la suite de NOTRE message : une
+            # réplique de la scène n'est pas un refus.
+            "message_envoye": "\n".join(
+                message_scene(ctx, premiere, reprise)
+                for premiere, reprise in ((False, False), (False, True), (True, False))
+            ),
+        }
+        extras.pop("occurrences_avant", None)
+        lecture = dataclasses.replace(ctx, extras=extras)
+        quota = self._refus_dans_la_reponse(page, sel, marqueur, lecture)
+        if quota and not quota.startswith("Tu as déclaré"):
+            return base.ResultatGeneration(
+                base.QUOTA,
+                f"{quota} Aucune vidéo n'a été produite : il n'y a rien à récupérer.",
+                url=page.url,
+            )
+        moderation = self._moderation_dans_la_reponse(page, sel, marqueur, lecture)
+        if moderation:
+            return base.ResultatGeneration(
+                base.ECHEC,
+                f"Grok a refusé cette scène (modération) : « {moderation} » Aucune "
+                "vidéo n'a été produite : il n'y a rien à récupérer, et la vidéo d'une "
+                "autre scène n'a pas été prise à sa place.",
+                instruction="Adapte le prompt vidéo (ou l'image de départ) de cette "
+                "scène dans l'onglet Scènes, puis clique « Réessayer » — ou importe "
+                "une vidéo faite à la main.",
+                refus_contenu=True,
+                url=page.url,
+            )
+        return None
 
     #: Combien de vidéos récentes on examine pour trouver celle de la scène.
     CANDIDATES_RECUPERATION = 8
@@ -959,7 +1040,10 @@ class AdaptateurGrok(base.Adaptateur):
         while time.time() < fin and stables < 3:
             time.sleep(1.5)
             maintenant = self._sources_videos(page, sel)
-            stables = stables + 1 if maintenant == vues else 0
+            # Un fil VIDE n'est pas un fil chargé : le 1er décembre 2026, « 0
+            # vidéo » est resté stable quatre secondes avant que Grok n'affiche
+            # les messages, et « Récupérer » a conclu qu'il n'y avait rien.
+            stables = stables + 1 if maintenant == vues and maintenant else 0
             vues = maintenant
         if stables < 3:
             ctx.journaliser(
@@ -973,7 +1057,7 @@ class AdaptateurGrok(base.Adaptateur):
     def _attendre_video(
         self, page, sel, avant: set[str], delai: int, ctx=None, marqueur: str = ""
     ) -> str:
-        """« video », « quota » ou « rien » au bout du delai.
+        """« video », « refus » (limite), « moderation », « arret », « ferme » ou « rien ».
 
         Grok annonce souvent la fin de son quota APRES l'envoi, dans sa
         reponse. Sans ce controle on attendait quinze minutes dans le vide,
@@ -993,6 +1077,13 @@ class AdaptateurGrok(base.Adaptateur):
         # Le relevé d'AVANT l'envoi : les vidéos écartées comme « trop tôt » ne
         # doivent pas masquer la nôtre si elle passe ensuite dans la réponse.
         avant_envoi = {a.split("?")[0] for a in avant}
+        vu_moderation = ""
+        # L'onglet peut perdre le fil en direct : le 1er décembre 2026, la vidéo
+        # de la scène 7 était prête chez Grok en 3 min 51 s, et l'onglet affichait
+        # encore « Creating video » deux heures plus tard. Passé le temps normal
+        # d'une vidéo, on RELIT la page de temps en temps (rien n'est renvoyé).
+        prochaine_relecture = time.time() + self.RELECTURE_APRES
+        relue = False
         while time.time() < fin:
             if navigateur.ARRET.is_set():
                 return "arret"
@@ -1000,7 +1091,24 @@ class AdaptateurGrok(base.Adaptateur):
                 # Attendre quinze minutes contre une page morte ne sert à rien :
                 # la vidéo, elle, continue peut-être chez Grok.
                 return "ferme"
+            if marqueur and time.time() >= prochaine_relecture:
+                prochaine_relecture = time.time() + self.RELECTURE_TOUTES_LES
+                vue = self._relire_la_page(page, sel, avant, avant_envoi, marqueur, ctx)
+                if vue == "video":
+                    return "video"
+                if vue is not None:
+                    relue = True
+                    avant = vue
             nouvelles = self._sources_videos(page, sel) - avant
+            if nouvelles and relue and marqueur:
+                # Page relue : elle a pu réafficher de VIEILLES vidéos de la
+                # conversation. Seule une vidéo posée sous notre message compte.
+                dans_la_reponse = self._videos_de_la_reponse(page, marqueur) or []
+                if any(a.split("?")[0] not in avant_envoi for a in dans_la_reponse):
+                    time.sleep(3)
+                    return "video"
+                avant |= nouvelles
+                nouvelles = set()
             if nouvelles and time.time() < plancher and marqueur:
                 # Le 16 novembre 2026, Grok a rendu une vidéo de 6 s en 25 s : le
                 # plancher l'a prise pour une ancienne vidéo et l'attente a couru
@@ -1031,10 +1139,52 @@ class AdaptateurGrok(base.Adaptateur):
                     if ctx is not None:
                         ctx.extras["refus"] = refus
                     return "refus"
+                # Refus de modération : lu deux contrôles de suite (10 s d'écart),
+                # Grok à l'arrêt, et toujours aucune vidéo sous notre message.
+                moderation = self._moderation_dans_la_reponse(page, sel, marqueur, ctx)
+                if moderation and moderation == vu_moderation:
+                    if ctx is not None:
+                        ctx.extras["moderation"] = moderation
+                    return "moderation"
+                vu_moderation = moderation
             if time.time() >= prochain_controle:
                 prochain_controle = time.time() + 10
             time.sleep(1.5)
         return "rien"
+
+    #: Temps normal d'une vidéo Grok (3 à 4 min) : avant, l'onglet n'est pas relu.
+    RELECTURE_APRES = 240
+    #: Ensuite, l'onglet est relu à cet intervalle jusqu'à la fin de l'attente.
+    RELECTURE_TOUTES_LES = 180
+
+    def _relire_la_page(
+        self, page, sel, avant: set[str], avant_envoi: set[str], marqueur: str, ctx
+    ) -> str | set[str] | None:
+        """Recharge l'onglet sans rien envoyer.
+
+        Rend « video » si la réponse à notre message contient une vidéo neuve,
+        sinon le nouveau repère (vidéos affichées après relecture), ou None si
+        le rechargement a échoué (l'attente continue sur l'onglet tel quel).
+        """
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            if ctx is not None:
+                ctx.journaliser(
+                    f"Relecture de l'onglet Grok impossible ({navigateur.premiere_ligne(exc)}) : "
+                    "l'attente continue. Rien n'a été renvoyé."
+                )
+            return None
+        if ctx is not None:
+            ctx.journaliser(
+                "Toujours aucune vidéo affichée : l'onglet Grok est relu (il a pu perdre "
+                "le fil en direct). Rien n'a été renvoyé, aucun crédit consommé."
+            )
+        affichees = self._videos_au_depart(page, sel, ctx, attente_max=30)
+        dans_la_reponse = self._videos_de_la_reponse(page, marqueur) or []
+        if any(a.split("?")[0] not in avant_envoi for a in dans_la_reponse):
+            return "video"
+        return avant | affichees
 
     def _prises_par_ressemblance(self, page, ctx, adresses: list[str]) -> list[str]:
         """Les prises, la plus proche de l'image de départ de la scène d'abord.
@@ -1101,11 +1251,18 @@ class AdaptateurGrok(base.Adaptateur):
         if (!feuilles.length) return null;
         const message = feuilles[feuilles.length - 1];
         const largeurMax = window.innerWidth * 0.6;
+        // Dans un chat de projet (dossier « Video »), le fil occupe toute la
+        // largeur : 1126 px sur 1380 le 30 novembre 2026. La règle des 60 % y
+        // rendait « aucune vidéo » alors qu'elle était sous notre message, et
+        // l'attente courait jusqu'au délai. Quand la page nomme son fil, c'est
+        // lui la limite ; la largeur ne sert que là où il n'est pas nommé.
+        const fil = message.closest('[data-testid="chat-transcript-scroller"]');
         let bloc = message.parentElement;
         while (bloc && bloc !== document.body) {
             // On reste dans le fil de discussion : un bloc plus large que 60 %
             // de la fenêtre déborde sur la galerie et les panneaux voisins.
-            if (bloc.getBoundingClientRect().width > largeurMax) return [];
+            if (fil ? !fil.contains(bloc)
+                    : bloc.getBoundingClientRect().width > largeurMax) return [];
             const suivantes = [...bloc.querySelectorAll('video')].filter(
                 v => message.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING);
             if (suivantes.length) {
@@ -1151,6 +1308,11 @@ class AdaptateurGrok(base.Adaptateur):
                 return neuves
             if time.time() >= fin:
                 return []
+            if premier_passage:
+                ctx.journaliser(
+                    "Une vidéo est apparue dans la page, mais pas encore sous notre "
+                    "message : on attend qu'elle soit dans la réponse de Grok."
+                )
             premier_passage = False
             time.sleep(3)
 

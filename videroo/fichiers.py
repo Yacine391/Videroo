@@ -78,6 +78,14 @@ def chemin_planche(dossier: str | Path, code: str, surnom: str, etat: str = "UNI
     return Path(dossier) / "references" / f"{code}_{slug(surnom)}{suffixe}.png"
 
 
+def chemin_decor(dossier: str | Path, nom: str) -> Path:
+    """Une photo de décor ou d'ambiance, sous son nom d'origine (le prompt le cite)."""
+    p = Path(Path(nom or "decor").name)
+    # Le nom reste lisible tel quel (IMG_5028.jpeg) : le prompt y renvoie.
+    propre = re.sub(r"[^A-Za-z0-9_-]+", "-", p.stem).strip("-")[:60] or "decor"
+    return Path(dossier) / "decors" / f"{propre}{p.suffix.lower()}"
+
+
 def chemin_image_scene(dossier: str | Path, numero: int) -> Path:
     return Path(dossier) / "scenes" / f"scene-{numero:02d}_image.png"
 

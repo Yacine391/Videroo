@@ -17,7 +17,7 @@ CHAMPS: list[dict[str, Any]] = [
         "libelle": "Mode par défaut",
         "type": "choix",
         "choix": [
-            ("auto", "auto — l'application pilote ChatGPT et Grok"),
+            ("auto", "auto — l'application pilote ChatGPT et le moteur vidéo"),
             ("assiste", "assisté — elle prépare, tu lances et tu importes"),
             ("demo", "démo — fichiers factices, aucun quota"),
         ],
@@ -42,12 +42,83 @@ CHAMPS: list[dict[str, Any]] = [
         "defaut": config.DELAI_ATTENTE_VIDEO,
         "min": 60,
         "max": 7200,
-        "aide": "Grok peut être long. Au-delà, la tâche passe en « à vérifier ».",
+        "aide": "Une vidéo peut être longue (file d'attente de Dreamina aux heures chargées). "
+        "Au-delà, la tâche passe en « à vérifier » : rien n'est renvoyé, la vidéo Dreamina est "
+        "relue automatiquement jusqu'à ce qu'elle soit prête.",
+    },
+    {
+        "cle": "fournisseur_video",
+        "groupe": "Génération",
+        "libelle": "Moteur des vidéos",
+        "type": "choix",
+        "choix": [
+            ("grok", "Grok (Imagine)"),
+            ("dreamina", "Dreamina — Seedance 2.0, en illimité seulement"),
+        ],
+        "defaut": "grok",
+        "aide": "Le site qui anime les images de départ. Dreamina n'envoie rien si la case "
+        "« En illimité » n'est pas cochée ou si le coût affiché n'est pas 0.",
+    },
+    {
+        "cle": "dreamina_modele",
+        "groupe": "Génération",
+        "libelle": "Modèle Dreamina",
+        "type": "choix",
+        "choix": [
+            ("normal", "Dreamina Seedance 2.0"),
+            ("rapide", "Dreamina Seedance 2.0 rapide"),
+        ],
+        "defaut": "normal",
+        "aide": "Les deux seuls modèles autorisés (illimités avec l'abonnement).",
+    },
+    {
+        "cle": "dreamina_rogner_haut",
+        "groupe": "Génération",
+        "libelle": "Lignes rognées en haut des vidéos Dreamina (pour 1280 de haut)",
+        "type": "entier",
+        "defaut": 43,
+        "min": 0,
+        "max": 200,
+        "aide": "Le badge « AI » de Dreamina occupe les lignes 13 à 41 d'une vidéo 720×1280 "
+        "(mesuré le 27 novembre 2026). 43 l'enlève ; la largeur est rognée d'autant pour garder "
+        "le 9:16. L'original est gardé dans scenes/originaux/. 0 = ne rien rogner.",
+    },
+    {
+        "cle": "diction_controle",
+        "groupe": "Génération",
+        "libelle": "Contrôler la diction de chaque vidéo (Whisper)",
+        "type": "booleen",
+        "defaut": False,
+        "aide": "Après chaque vidéo, Whisper (installé sur ta machine) transcrit ce qu'on "
+        "entend et le compare aux répliques. Trop d'écart : la vidéo est marquée « diction à "
+        "revoir » avec les mots fautifs.",
+    },
+    {
+        "cle": "diction_reprise",
+        "groupe": "Génération",
+        "libelle": "Diction ratée : refaire la vidéo une fois, prononciation renforcée",
+        "type": "booleen",
+        "defaut": False,
+        "aide": "Quand la chaîne automatique obtient une vidéo « diction à revoir », elle la "
+        "redemande UNE fois, avec une consigne de prononciation sur les mots mal dits. La "
+        "meilleure des deux prises reste en place, l'autre est gardée à côté. Jamais de "
+        "troisième essai tout seul. Sans effet si le contrôle de diction est éteint.",
+    },
+    {
+        "cle": "diction_seuil",
+        "groupe": "Génération",
+        "libelle": "Diction : part minimale des mots retrouvés (%)",
+        "type": "entier",
+        "defaut": 85,
+        "min": 50,
+        "max": 100,
+        "aide": "En dessous, la vidéo est marquée « diction à revoir ». Les petits mots "
+        "(je, de, y, que…) ne comptent pas.",
     },
     {
         "cle": "durees_grok",
         "groupe": "Génération",
-        "libelle": "Durées acceptées par Grok (secondes, séparées par des virgules)",
+        "libelle": "Durées acceptées par le moteur vidéo (secondes, séparées par des virgules)",
         "type": "texte",
         "defaut": ",".join(str(d) for d in config.DUREES_GROK),
         "aide": "Une scène dont la durée n'est pas dans cette liste est refusée avant envoi.",
@@ -262,6 +333,12 @@ def affichage_navigateur() -> str:
     valeur = str(lire("navigateur_affichage"))
     connus = ("ecran_virtuel", "fenetre", "hors_ecran", "invisible")
     return valeur if valeur in connus else "ecran_virtuel"
+
+
+def fournisseur_video() -> str:
+    """Le site qui fait les vidéos : Grok ou Dreamina."""
+    valeur = str(lire("fournisseur_video") or "grok")
+    return valeur if valeur in ("grok", "dreamina") else "grok"
 
 
 def durees_grok() -> tuple[int, ...]:

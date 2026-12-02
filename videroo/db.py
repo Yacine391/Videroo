@@ -192,6 +192,16 @@ CREATE TABLE IF NOT EXISTS reglages (
     valeur TEXT
 );
 
+-- Ce que le moteur vidéo sait dire ou non, appris des vidéos réellement obtenues :
+-- pour chaque mot de réplique, combien de fois il a été demandé et combien de
+-- fois on ne l'a pas entendu tel quel (contrôle de diction).
+CREATE TABLE IF NOT EXISTS diction_mots (
+    mot TEXT PRIMARY KEY,
+    dits INTEGER NOT NULL DEFAULT 0,
+    rates INTEGER NOT NULL DEFAULT 0,
+    entendu TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_journal_projet ON journal (projet_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_taches_projet ON taches (projet_id, id DESC);
 """
@@ -226,6 +236,19 @@ COLONNES_SUPPLEMENTAIRES: dict[str, dict[str, str]] = {
         # 1 = tu as confirmé que ce plan ne montre aucun personnage (archive,
         # objet, décor) : il se valide sans planche.
         "sans_personnage": "INTEGER DEFAULT 0",
+        # Photos de décor ou d'ambiance (moodboard) jointes à ChatGPT avec les
+        # planches pour l'image de cette scène. Chemins dans le dossier du projet.
+        "decors": "TEXT",
+        # Prompt vidéo condensé pour un moteur qui limite la longueur (Dreamina :
+        # 4 000 caractères). Le prompt d'origine reste intact dans prompt_video.
+        "prompt_video_court": "TEXT",
+        # Contrôle de diction (videroo/diction.py) : ce que Whisper entend dans
+        # la vidéo, comparé aux répliques. Un avis, jamais une relance.
+        "diction_etat": "TEXT",
+        "diction_score": "REAL",
+        "diction_entendu": "TEXT",
+        "diction_detail": "TEXT",
+        "diction_signature": "TEXT",
     },
     "taches": {
         "envoye": "INTEGER NOT NULL DEFAULT 1",
@@ -235,6 +258,29 @@ COLONNES_SUPPLEMENTAIRES: dict[str, dict[str, str]] = {
         # recuperation dont on sait deja qu'elle ne ramenera rien de neuf.
         "recup_doublons": "INTEGER NOT NULL DEFAULT 0",
         "recup_doublon_de": "TEXT",
+        # Le fournisseur a refusé le CONTENU (modération) dans sa réponse : rien
+        # n'existe chez lui, « Récupérer » n'a rien à lire. Un fait enregistré,
+        # pas deviné à la lecture du message.
+        "refus_contenu": "INTEGER NOT NULL DEFAULT 0",
+        # Relectures d'affilée où le fournisseur ne montrait AUCUNE trace de cet
+        # envoi. Sans ce compteur, une vidéo « envoyée » dont la carte n'existe
+        # pas faisait attendre la chaîne indéfiniment, sans rien dire.
+        "recup_introuvable": "INTEGER NOT NULL DEFAULT 0",
+        # Relectures automatiques déjà faites d'une image « à vérifier » (ChatGPT).
+        # Plafonnées : au-delà, la chaîne cesse d'attendre et te rend la décision.
+        "relectures": "INTEGER NOT NULL DEFAULT 0",
+        # La relecture a PROUVÉ que le fournisseur a fini sans rien produire
+        # (prompt présent, réponse terminée, aucun média). Donne droit à UN renvoi
+        # automatique : 28/11/2026, l'image 7 sans réponse a arrêté la chaîne 4 h.
+        "sans_resultat": "INTEGER NOT NULL DEFAULT 0",
+        # Reprise automatique pour diction ratée (origine = 'diction') : la
+        # consigne de prononciation ajoutée au prompt, le fichier de la première
+        # prise mis de côté, son score, et 1 quand le choix entre les deux prises
+        # est fait (la meilleure reste en place, l'autre est gardée à côté).
+        "consigne": "TEXT",
+        "remplace": "TEXT",
+        "score_avant": "REAL",
+        "solde": "INTEGER NOT NULL DEFAULT 0",
     },
     "comptes_ia": {
         "reset_jour": "INTEGER",
@@ -260,7 +306,15 @@ COLONNES_SUPPLEMENTAIRES: dict[str, dict[str, str]] = {
         "comptes_de": "TEXT",
         # 1 = les planches sont déjà dans le chat ChatGPT du projet : pas besoin
         # de les joindre aux images (Grok, lui, reçoit toujours de vrais fichiers).
-        "refs_dans_chat": "INTEGER DEFAULT 0",   # projet de la partie precedente d'une serie
+        "refs_dans_chat": "INTEGER DEFAULT 0",
+        # Conversation ChatGPT de l'histoire POUR CHAQUE COMPTE ({id: adresse}).
+        # Un chat de Jules ne s'ouvre pas dans le navigateur de Laura : à la
+        # bascule, Laura repart de SON chat (ou d'un chat neuf, planches jointes).
+        "chats_chatgpt": "TEXT",
+        # Espace de travail Dreamina de l'histoire (generate?workspace=…) : les
+        # cartes de ses vidéos y restent, avec leur prompt. La page d'accueil,
+        # elle, n'en montre aucune.
+        "dreamina_url": "TEXT",   # projet de la partie precedente d'une serie
         "etiquettes_inconnues": "TEXT",   # lecteur_souple : étiquettes à apprendre
         # 1 = la chaîne attend un quota dont l'heure de retour est connue et
         # proche : elle a le droit de repartir seule. Jamais posé autrement.
@@ -277,16 +331,32 @@ COLONNES_SUPPLEMENTAIRES: dict[str, dict[str, str]] = {
 GARDE_FOUS = """
 DROP INDEX IF EXISTS idx_une_auto_par_cible;
 DROP INDEX IF EXISTS idx_une_active_par_cible;
+DROP INDEX IF EXISTS idx_une_reprise_diction_par_cible;
 
 -- GARDE-FOU CENTRAL : une seule generation AUTOMATIQUE par element.
 -- Une tentative qui s'est arretee AVANT le moindre envoi (envoye = 0) n'a
--- rien coute : elle ne verrouille pas l'element. Toute autre relance doit
+-- rien coute : elle ne verrouille pas l'element, qu'elle ait fini en « echec »
+-- ou en « a verifier » (navigateur indisponible, PC eteint). Une tache « a
+-- verifier » ENVOYEE, elle, verrouille toujours. Toute autre relance doit
 -- etre explicite (origine = 'manuel').
+-- Seule exception : l'echec dont la relecture a PROUVE que le fournisseur n'a
+-- rien produit (sans_resultat = 1). Il n'y en a jamais qu'UN par element (le
+-- second constat est enregistre comme un echec ordinaire, qui verrouille) :
+-- le prompt repart donc une fois tout seul, jamais deux.
 CREATE UNIQUE INDEX idx_une_auto_par_cible
     ON taches (projet_id, cible_type, cible_id)
     WHERE origine = 'auto'
-      AND (statut IN ('en_attente', 'en_cours', 'termine', 'a_verifier')
-           OR (statut = 'echec' AND envoye = 1));
+      AND (statut IN ('en_attente', 'en_cours', 'termine')
+           OR (statut = 'a_verifier' AND envoye = 1)
+           OR (statut = 'echec' AND envoye = 1 AND sans_resultat = 0));
+
+-- GARDE-FOU : une seule reprise automatique pour diction ratee par element,
+-- quel que soit son sort (29/11/2026 : « relance en etant plus dur sur les
+-- prononciations quand ca rate » — une fois, jamais en boucle : une video
+-- coute pres d'une heure).
+CREATE UNIQUE INDEX idx_une_reprise_diction_par_cible
+    ON taches (projet_id, cible_type, cible_id)
+    WHERE origine = 'diction';
 
 -- GARDE-FOU : une seule tache active par element, quelle que soit l'origine.
 CREATE UNIQUE INDEX idx_une_active_par_cible

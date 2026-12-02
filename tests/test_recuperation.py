@@ -169,7 +169,10 @@ class TestAttenteDImage(unittest.TestCase):
         sel = dict(SEL, refus_quota=[r"atteint (la|votre|ta) limite"])
         with avec_lecture_dimages(), mock.patch.object(
             nav, "apres_notre_message",
-            return_value={"texte": "Création de l'image en cours…", "images": []},
+            # L'image qui arrive est DANS la réponse à notre message (elle
+            # change d'adresse en se posant : b, b2, b3…).
+            return_value={"texte": "Création de l'image en cours…",
+                          "images": ["b", "b2", "b3", "b4"]},
         ):
             trouvee, souci = chatgpt.AdaptateurChatGPT()._attendre_image(
                 page, sel, ["a"], 30, None,

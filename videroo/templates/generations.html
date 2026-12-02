@@ -6,7 +6,7 @@
 <div class="carte" style="border-color:#3b7ddd">
   <h3 style="margin-top:0">Production complète</h3>
   <p class="mono">Un seul bouton : l'application fait les planches dans ChatGPT, puis pour
-  chaque scène l'image de départ dans ChatGPT et la vidéo dans Grok — dans l'ordre, une
+  chaque scène l'image de départ dans ChatGPT et la vidéo dans {{ moteur_video() }} — dans l'ordre, une
   génération à la fois. Quand un élément n'aboutit pas, elle reste dessus : elle ne saute
   jamais à la scène suivante. Elle ne réessaie d'elle-même que si rien n'est parti chez le
   fournisseur — trois fois au plus. Dès qu'un quota a pu être dépensé, elle s'arrête et te
@@ -42,13 +42,13 @@
   {% else %}
     <form method="post" action="/projets/{{ p.id }}/production" class="rangee">
       <select name="mode" style="width:auto">
-        <option value="auto" {{ 'selected' if mode_defaut == 'auto' }}>auto — l'application pilote ChatGPT et Grok</option>
+        <option value="auto" {{ 'selected' if mode_defaut == 'auto' }}>auto — l'application pilote ChatGPT et {{ moteur_video() }}</option>
         <option value="assiste" {{ 'selected' if mode_defaut == 'assiste' }}>assisté — elle prépare, tu lances et tu importes</option>
       </select>
       <button type="submit" {{ 'disabled' if not production.suivante }}>Lancer la production complète</button>
     </form>
     <p class="mono">En mode auto, la fenêtre du navigateur dédié s'ouvre : connecte-toi une
-    fois à ChatGPT et à Grok, puis relance. En mode assisté, la chaîne avance à chaque fois
+    fois à ChatGPT et à {{ moteur_video() }}, puis relance. En mode assisté, la chaîne avance à chaque fois
     que tu importes un résultat.</p>
   {% endif %}
 </div>
@@ -237,7 +237,7 @@ l'automatisation du site fonctionne. Le lot et la production complète attendron
     {% if s.image_ok and not s.video_ok %}
       <form method="post" action="/projets/{{ p.id }}/generer" class="rangee">
         <input type="hidden" name="cible_type" value="video"><input type="hidden" name="cible_id" value="{{ s.id }}">
-        <input type="hidden" name="fournisseur" value="grok">
+        <input type="hidden" name="fournisseur" value="{{ fournisseur_video }}">
         <input type="hidden" name="origine" value="auto">
         <select name="mode" style="width:auto">
           {% for cle in modes %}<option value="{{ cle }}" {{ 'selected' if cle == mode_defaut }}>{{ cle }}</option>{% endfor %}
@@ -245,9 +245,9 @@ l'automatisation du site fonctionne. Le lot et la production complète attendron
         <button class="petit" type="submit">Vidéo</button></form>
     {% endif %}
     {% if s.video_ok %}
-      <form method="post" action="/projets/{{ p.id }}/regenerer" onsubmit="return confirm('Régénérer cette vidéo ? Cela consomme un quota Grok.');">
+      <form method="post" action="/projets/{{ p.id }}/regenerer" onsubmit="return confirm('Régénérer cette vidéo ? C est une nouvelle génération chez {{ moteur_video() }}.');">
         <input type="hidden" name="cible_type" value="video"><input type="hidden" name="cible_id" value="{{ s.id }}">
-        <input type="hidden" name="fournisseur" value="grok"><input type="hidden" name="mode" value="{{ mode_defaut }}">
+        <input type="hidden" name="fournisseur" value="{{ fournisseur_video }}"><input type="hidden" name="mode" value="{{ mode_defaut }}">
         <button class="danger petit" type="submit">Régénérer la vidéo</button></form>
     {% endif %}
     </div>

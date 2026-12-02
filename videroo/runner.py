@@ -12,13 +12,14 @@ Règles non négociables appliquees ici :
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import comptes, config, db, fichiers, media, reglages
+from . import comptes, condense, config, db, diction, fichiers, media, reglages
 from .adresses import est_une_conversation
 from .adapters import base
 from .adapters import navigateur as nav
@@ -52,7 +53,7 @@ def empreinte(texte: str) -> str:
 #: Les deux fournisseurs travaillent en parallèle : pendant que Grok rend une
 #  vidéo, ChatGPT prépare l'image de la scène suivante. Chacun garde sa règle
 #  « une seule génération automatique par élément » et son propre quota.
-FOURNISSEURS = ("chatgpt", "grok")
+FOURNISSEURS = ("chatgpt", "grok", "dreamina")
 
 
 def tache_active(fournisseur: str | None = None) -> sqlite3.Row | None:
@@ -77,6 +78,48 @@ def taches_cible(projet_id: int, cible_type: str, cible_id: int) -> list[sqlite3
         " ORDER BY id",
         (projet_id, cible_type, cible_id),
     )
+
+
+def _sans_resultat(tache) -> bool:
+    """La relecture a-t-elle PROUVÉ que le fournisseur n'a rien produit ?"""
+    try:
+        return bool(tache["sans_resultat"])
+    except (IndexError, KeyError):
+        return False
+
+
+def _relectures(tache) -> int:
+    try:
+        return int(tache["relectures"] or 0)
+    except (IndexError, KeyError):
+        return 0
+
+
+def _generation_auto_deja_faite(anciennes):
+    """La tâche qui a consommé l'unique génération automatique de l'élément, ou None."""
+    for t in anciennes:
+        if t["origine"] != "auto":
+            continue
+        if t["statut"] not in config.STATUTS_TACHE_VIVANTS:
+            continue
+        # Un echec qui s'est arrete AVANT le moindre envoi n'a rien coute :
+        # il ne consomme pas l'unique generation automatique de l'element.
+        # Même règle pour une tâche « à vérifier » dont RIEN n'est parti
+        # (navigateur indisponible, PC éteint) : etat_cible la dit « à faire »,
+        # la mise en file doit dire pareil. Le 27/11/2026, la scène 4 restait
+        # ainsi « à faire » et refusée à la fois : chaîne lancée, rien en file.
+        if t["statut"] == "echec" and not _a_envoye(t):
+            continue
+        if t["statut"] == "a_verifier" and _jamais_partie(t):
+            continue
+        # Réponse vide PROUVÉE par la relecture : rien n'a été produit. Le prompt
+        # peut repartir UNE fois tout seul (décision du 28/11/2026). Il n'existe
+        # jamais qu'une tâche ainsi marquée par élément : le second constat est
+        # enregistré comme un échec ordinaire, qui compte.
+        if t["statut"] == "echec" and _sans_resultat(t):
+            continue
+        return t
+    return None
 
 
 def resume_projet(projet_id: int) -> dict:
@@ -132,6 +175,14 @@ def _codes_video(scene) -> list[str]:
         return []
 
 
+def _decors(scene) -> list[str]:
+    """Les photos de décor jointes à l'image de cette scène (après les planches)."""
+    try:
+        return db.charger_json(scene["decors"], []) or []
+    except (IndexError, KeyError):
+        return []
+
+
 def pieces_jointes_video(projet_id: int, scene_id: int) -> list[Path]:
     """Ce qui part vraiment avec un prompt video, dans l'ordre des @imageN.
 
@@ -152,14 +203,56 @@ def pieces_jointes_video(projet_id: int, scene_id: int) -> list[Path]:
     return joints
 
 
+def _chats_chatgpt(projet) -> dict[str, str]:
+    try:
+        return db.charger_json(projet["chats_chatgpt"], {}) or {}
+    except (IndexError, KeyError):
+        return {}
+
+
+def _premier_compte(site: str, pool: str | None) -> dict | None:
+    """Le compte de tête de la rotation, quota ou pas : celui des anciens chats."""
+    return next(
+        (c for c in comptes.liste(site) if c["actif"] and comptes._meme_proprietaire(c, pool)),
+        None,
+    )
+
+
+def conversation_chatgpt(projet, compte_id: int) -> str:
+    """La conversation ChatGPT de cette histoire DANS ce compte (vide : chat neuf).
+
+    26 novembre 2026 : Laura devient le secours de Jules. Le chat mémorisé du
+    projet a été créé dans le compte de Jules ; ouvert dans le navigateur de
+    Laura, il n'existe pas. Chaque compte a donc sa conversation. L'ancienne
+    adresse unique (`chatgpt_chat_url`) reste celle du compte de tête, sauf si
+    elle est déjà enregistrée au nom d'un autre compte.
+    """
+    chats = _chats_chatgpt(projet)
+    if compte_id and str(compte_id) in chats:
+        return chats[str(compte_id)]
+    ancienne = (projet["chatgpt_chat_url"] or "").strip()
+    if not ancienne or not compte_id:
+        return ancienne
+    if ancienne in chats.values():
+        return ""
+    tete = _premier_compte("chatgpt", projet["comptes_de"])
+    return ancienne if tete is None or tete["id"] == compte_id else ""
+
+
 def planches_dans_le_chat(projet_id: int) -> bool:
     """Tu as dit que les planches sont déjà dans la conversation ChatGPT du projet.
 
     Ça ne vaut que si cette conversation est connue : un chat neuf, lui, ne
-    contient aucune planche, et l'image sortirait avec d'autres visages.
+    contient aucune planche, et l'image sortirait avec d'autres visages. Et
+    seulement pour le compte qui l'a : le chat neuf du compte de secours ne
+    contient aucune planche non plus.
     """
     projet = _projet(projet_id)
-    return bool(projet["refs_dans_chat"]) and est_une_conversation(projet["chatgpt_chat_url"] or "")
+    ancienne = (projet["chatgpt_chat_url"] or "").strip()
+    if not projet["refs_dans_chat"] or not est_une_conversation(ancienne):
+        return False
+    actif = comptes.compte_actif("chatgpt", projet["comptes_de"])
+    return conversation_chatgpt(projet, actif["id"] if actif else 0) == ancienne
 
 
 def _refs_manquantes(
@@ -236,6 +329,13 @@ def controles_avant_lancement(projet_id: int, cible_type: str, cible_id: int) ->
         manquantes = _refs_manquantes(
             projet_id, scene, dans_le_chat=planches_dans_le_chat(projet_id)
         )
+        for chemin in _decors(scene):
+            if not fichiers.fichier_utilisable(chemin):
+                raise GenerationRefusee(
+                    f"Scène {scene['numero']} : la photo de décor {Path(chemin).name} "
+                    "a disparu du dossier du projet. Joins-la de nouveau avant de générer."
+                )
+            fichiers.verifier_appartenance(chemin, projet_id, projet["dossier"])
         if manquantes:
             raise GenerationRefusee(
                 f"Scène {scene['numero']} : références réellement absentes — "
@@ -377,7 +477,7 @@ def demander(
     """Met une génération en file. Lève GenerationRefusee avec un motif clair."""
     if cible_type not in CIBLES:
         raise GenerationRefusee(f"Type de cible inconnu : {cible_type}")
-    if origine not in ("auto", "manuel"):
+    if origine not in ("auto", "manuel", "diction"):
         raise GenerationRefusee("Origine invalide.")
 
     controles_avant_lancement(projet_id, cible_type, cible_id)
@@ -402,20 +502,19 @@ def demander(
                 f"(#{t['id']}). Aucune seconde génération lancée."
             )
     if origine == "auto":
-        for t in anciennes:
-            if t["origine"] != "auto":
-                continue
-            if t["statut"] not in config.STATUTS_TACHE_VIVANTS:
-                continue
-            # Un echec qui s'est arrete AVANT le moindre envoi n'a rien coute :
-            # il ne consomme pas l'unique generation automatique de l'element.
-            if t["statut"] == "echec" and not _a_envoye(t):
-                continue
+        t = _generation_auto_deja_faite(anciennes)
+        if t is not None:
             raise GenerationRefusee(
                 f"{libelle} : la génération automatique a déjà eu lieu "
                 f"(tâche #{t['id']}, statut « {t['statut'].replace('_', ' ')} »). "
                 "Une relance doit venir d'un clic explicite de ta part."
             )
+
+    if origine == "diction" and any(t["origine"] == "diction" for t in anciennes):
+        raise GenerationRefusee(
+            f"{libelle} : la reprise automatique pour diction a déjà eu lieu. "
+            "Une autre relance doit venir d'un clic explicite de ta part."
+        )
 
     prompt = _prompt_de(projet_id, cible_type, cible_id)
     try:
@@ -484,11 +583,14 @@ def medias_deja_rattaches(
         retenir("planche", p["id"], p["ref_path"],
                 f"la planche {p['code']} {p['surnom']}")
     for s in db.q(
-        "SELECT id, numero, image_path, video_path FROM scenes WHERE projet_id=?",
+        "SELECT id, numero, image_path, video_path, decors FROM scenes WHERE projet_id=?",
         (projet_id,),
     ):
         retenir("image", s["id"], s["image_path"], f"l'image de la scène {s['numero']}")
         retenir("video", s["id"], s["video_path"], f"la vidéo de la scène {s['numero']}")
+        # Une photo de décor envoyée avec le prompt n'est jamais l'image produite.
+        for chemin in _decors(s):
+            retenir("", -1, chemin, f"la photo de décor {Path(chemin).name}")
     pr = db.q1("SELECT miniature_path, chatgpt_chat_url FROM projets WHERE id=?",
                (projet_id,))
     if pr is not None:
@@ -578,6 +680,9 @@ def _enregistrer_resultat_existant(
                 projet_id,
                 "alerte",
             )
+        # Avis sur la diction, dans un fil à part (réglage « diction_controle ») :
+        # la chaîne ne l'attend pas, et rien n'est relancé sur son constat.
+        diction.controler_plus_tard(projet_id, cible_id)
     elif cible_type == "miniature":
         db.exec1("UPDATE projets SET miniature_path=? WHERE id=?", (str(cible), projet_id))
     db.journaliser(
@@ -587,7 +692,7 @@ def _enregistrer_resultat_existant(
 
 
 def recuperer_resultat(
-    projet_id: int, cible_type: str, cible_id: int, rang: int = 1
+    projet_id: int, cible_type: str, cible_id: int, rang: int = 1, discret: bool = False
 ) -> dict:
     """Va chercher chez le fournisseur un resultat DEJA produit. Rien n'est envoye.
 
@@ -600,7 +705,7 @@ def recuperer_resultat(
     if cible_type not in ("image", "video", "planche", "miniature"):
         raise GenerationRefusee(f"Type inconnu : {cible_type}.")
 
-    fournisseur = "grok" if cible_type == "video" else "chatgpt"
+    fournisseur = reglages.fournisseur_video() if cible_type == "video" else "chatgpt"
     precedente = db.q1(
         "SELECT * FROM taches WHERE projet_id=? AND cible_type=? AND cible_id=?"
         " ORDER BY id DESC LIMIT 1",
@@ -640,10 +745,15 @@ def recuperer_resultat(
     # celle qu'on cherche : sans ce reglage, une recolte ratee deux scenes plus
     # tot restait irrecuperable autrement qu'en regenerant.
     ctx.extras = {**ctx.extras, "rang": max(1, int(rang))}
-    db.journaliser(
-        f"RÉCUPÉRATION (sans génération) — {ctx.libelle} chez {fournisseur}.",
-        projet_id,
-    )
+    if cible_type == "video":
+        ctx.suivante = lambda: contexte_de_la_suivante(fournisseur, projet_id, cible_id)
+    if not discret:
+        # Les relectures automatiques (toutes les 75 s) n'écrivent dans le journal
+        # que ce qui CHANGE : sinon il ne contiendrait plus qu'elles.
+        db.journaliser(
+            f"RÉCUPÉRATION (sans génération) — {ctx.libelle} chez {fournisseur}.",
+            projet_id,
+        )
     resultat = nav.session(fournisseur).executer(outil.recuperer, ctx)
 
     if resultat.etat == base.QUOTA:
@@ -659,10 +769,60 @@ def recuperer_resultat(
             )
         db.journaliser(f"Récupération : {resultat.message}", projet_id, "alerte")
         return {"ok": False, "message": resultat.message, "etat": base.QUOTA}
-    if resultat.etat != base.TERMINE:
-        db.journaliser(
-            f"Récupération sans résultat : {resultat.message}", projet_id, "alerte"
+    if resultat.etat == base.ECHEC:
+        # Le fournisseur a refusé le CONTENU (modération) : sa réponse le dit.
+        # Rien à récupérer, et plus rien « à vérifier » : l'élément est en échec
+        # après envoi. Une nouvelle tentative ne viendra que de toi.
+        if precedente is not None and precedente["statut"] in ("a_verifier", "echec"):
+            db.exec1(
+                "UPDATE taches SET statut='echec', refus_contenu=?, message=?, fini_le=?"
+                + (", envoye=0" if resultat.rien_envoye else "")
+                + " WHERE id=?",
+                (1 if resultat.refus_contenu else 0,
+                 f"{resultat.message} {resultat.instruction}".strip(), db.maintenant(),
+                 precedente["id"]),
+            )
+        db.journaliser(f"Récupération : {resultat.message}", projet_id, "alerte")
+        return {"ok": False, "message": resultat.message, "etat": base.ECHEC}
+    if (resultat.etat == base.A_VERIFIER and resultat.sans_resultat
+            and precedente is not None and precedente["statut"] == "a_verifier"):
+        # Prouvé à la lecture : le fournisseur a fini et n'a rien produit. La tâche
+        # n'est plus « à vérifier » (il n'y a rien à récupérer). Au PREMIER constat
+        # elle est marquée « sans résultat » : la chaîne, si elle tourne, renverra le
+        # prompt une fois. Au second, c'est un échec ordinaire : la décision te revient.
+        deja = sum(1 for a in taches_cible(projet_id, cible_type, cible_id)
+                   if a["statut"] == "echec" and _sans_resultat(a))
+        premier = deja < RENVOIS_SANS_RESULTAT
+        message = f"{resultat.message} {resultat.instruction}".strip()
+        if not premier:
+            message = (f"{fournisseur} n'a rien produit deux fois de suite pour cet élément : "
+                       "le prompt a déjà été renvoyé une fois tout seul, pas davantage. "
+                       + message)
+        db.exec1(
+            "UPDATE taches SET statut='echec', sans_resultat=?, message=?, fini_le=? WHERE id=?",
+            (1 if premier else 0, message, db.maintenant(), precedente["id"]),
         )
+        db.journaliser(
+            f"Relecture de {ctx.libelle} : {resultat.message} Constaté sur la page de "
+            f"{fournisseur} — rien n'existe chez lui."
+            + ("" if premier else " C'est la seconde fois : plus de renvoi automatique."),
+            projet_id, "alerte", precedente["id"])
+        return {"ok": False, "message": resultat.message, "etat": base.ECHEC}
+    if resultat.etat != base.TERMINE:
+        if (precedente is not None and resultat.etat == base.A_VERIFIER
+                and precedente["statut"] == "a_verifier"):
+            # « Pas encore prête » (la carte existe) remet le compteur à zéro ;
+            # « aucune carte à ce nom » l'avance : au bout de INTROUVABLE_MAX
+            # relectures, la chaîne cesse d'attendre et te rend la décision.
+            db.exec1(
+                "UPDATE taches SET recup_introuvable=?, message=? WHERE id=?",
+                ((_introuvable(precedente) + 1) if resultat.introuvable else 0,
+                 f"{resultat.message} {resultat.instruction}".strip(), precedente["id"]),
+            )
+        if not discret:
+            db.journaliser(
+                f"Récupération sans résultat : {resultat.message}", projet_id, "alerte"
+            )
         return {"ok": False, "message": resultat.message, "etat": resultat.etat}
 
     chemin = Path(resultat.chemin or cible)
@@ -711,7 +871,376 @@ def recuperer_resultat(
              precedente["id"]),
         )
     db.journaliser(f"Récupéré sans générer : {resultat.message}", projet_id)
+    if not discret:
+        # L'élément qui arrêtait la chaîne est réglé : elle repart d'elle-même,
+        # comme son message d'arrêt le promet. Le 1er décembre 2026, la vidéo de
+        # la scène 7 était rattachée, la chaîne allumée — et rien ne partait.
+        # (Les récoltes automatiques, « discrètes », relancent déjà la chaîne.)
+        planifier(projet_id)
     return {"ok": True, "message": resultat.message, "etat": base.TERMINE}
+
+
+#: Fournisseurs dont chaque résultat porte le nom de sa scène (Dreamina :
+#  « scene-03_image » en tête de carte). Aller le relire ne peut pas ramener
+#  la vidéo d'une autre scène : la récupération peut donc se faire seule.
+RECOLTE_AUTO = ("dreamina",)
+#: Pause entre deux relectures automatiques d'une même tâche « à vérifier ».
+#  Chaque relecture regarde la page pendant une minute : avec 75 s, la page du
+#  fournisseur n'est quittée des yeux que quelques secondes, et le pourcentage
+#  affiché dans l'atelier reste celui du moment.
+RECOLTE_INTERVALLE = 75
+_derniere_recolte: dict[int, float] = {}
+#: Relectures d'affilée sans AUCUNE carte au nom de la scène avant de cesser
+#  d'attendre : rien ne tourne à ce nom, la décision revient à l'utilisateur.
+INTROUVABLE_MAX = 3
+
+
+#: Fournisseurs dont les IMAGES « à vérifier » sont relues toutes seules : la
+#  lecture est ancrée sur notre prompt dans la conversation, elle ne peut pas
+#  ramener l'image d'une autre scène.
+RELECTURE_IMAGES = ("chatgpt",)
+#: Pause entre deux relectures d'une même image, et nombre de relectures avant
+#  de cesser d'attendre (12 × 2 min : une réponse figée depuis 24 min ne viendra plus).
+RELECTURE_IMAGES_INTERVALLE = 120
+RELECTURES_MAX = 12
+#: Renvois automatiques autorisés quand la relecture PROUVE que rien n'a été produit.
+RENVOIS_SANS_RESULTAT = 1
+
+
+def images_a_relire(fournisseur: str) -> list[sqlite3.Row]:
+    """Les images ENVOYÉES en mode auto, restées sans réponse, d'une chaîne en marche."""
+    if fournisseur not in RELECTURE_IMAGES:
+        return []
+    return [
+        t for t in db.q(
+            "SELECT t.* FROM taches t JOIN projets p ON p.id = t.projet_id"
+            " WHERE t.fournisseur=? AND t.cible_type IN ('image','planche','miniature')"
+            "   AND t.statut='a_verifier' AND t.envoye=1 AND t.mode='auto'"
+            "   AND COALESCE(t.recup_doublons, 0)=0 AND p.archive=0 AND p.pipeline=1"
+            "   AND p.statut NOT IN ('pause','arrete')"
+            "   AND t.id = (SELECT MAX(d.id) FROM taches d WHERE d.projet_id=t.projet_id"
+            "               AND d.cible_type=t.cible_type AND d.cible_id=t.cible_id)"
+            " ORDER BY t.id",
+            (fournisseur,),
+        )
+        if _relectures(t) < RELECTURES_MAX
+    ]
+
+
+def _suivie_automatiquement(tache, statut: str, envoye: bool) -> bool:
+    """Cette tâche « à vérifier » sera-t-elle relue toute seule ? Alors la chaîne
+    reste allumée : l'autre fournisseur continue, et celui-ci reprendra après."""
+    if statut != base.A_VERIFIER or not envoye or tache["mode"] != "auto":
+        return False
+    if tache["cible_type"] == "video":
+        return tache["fournisseur"] in RECOLTE_AUTO
+    return tache["fournisseur"] in RELECTURE_IMAGES
+
+
+def _introuvable(tache) -> int:
+    try:
+        return int(tache["recup_introuvable"] or 0)
+    except (IndexError, KeyError):
+        return 0
+
+
+def videos_en_calcul(fournisseur: str) -> list[sqlite3.Row]:
+    """Les vidéos ENVOYÉES à ce fournisseur dont on attend encore le résultat.
+
+    Seule la dernière tâche de chaque scène compte. Tant qu'il y en a une, la
+    place du fournisseur est prise : on la relit, on n'envoie rien d'autre.
+    """
+    if fournisseur not in RECOLTE_AUTO:
+        return []
+    return [
+        t for t in db.q(
+            "SELECT t.* FROM taches t JOIN projets p ON p.id = t.projet_id"
+            " WHERE t.fournisseur=? AND t.cible_type='video' AND t.statut='a_verifier'"
+            "   AND t.envoye=1 AND COALESCE(t.recup_doublons, 0)=0 AND p.archive=0"
+            "   AND t.id = (SELECT MAX(d.id) FROM taches d WHERE d.projet_id=t.projet_id"
+            "               AND d.cible_type='video' AND d.cible_id=t.cible_id)"
+            " ORDER BY t.id",
+            (fournisseur,),
+        )
+        if _introuvable(t) < INTROUVABLE_MAX
+    ]
+
+
+def contexte_de_la_suivante(fournisseur: str, projet_id: int, cible_id: int):
+    """Le contexte de la prochaine vidéo que ce fournisseur aura à faire, ou None.
+
+    Sert à la PRÉPARER dans la zone de saisie pendant que la vidéo en cours est
+    calculée (Dreamina : une seule à la fois, près d'une heure d'attente). Rien
+    n'est mis en file ici, rien n'est envoyé : la vraie décision reste celle de
+    la chaîne, et l'adaptateur revérifie tout au moment d'envoyer.
+    """
+    if fournisseur not in RECOLTE_AUTO:
+        return None
+    suivante = None
+    reelle = None
+    # 1. Ce qui attend déjà dans la file de ce fournisseur (régénérations demandées).
+    for t in db.q(
+        "SELECT t.* FROM taches t JOIN projets p ON p.id = t.projet_id"
+        " WHERE t.statut='en_attente' AND t.fournisseur=? AND t.cible_type='video'"
+        "   AND p.archive=0 AND p.statut NOT IN ('pause','arrete') ORDER BY t.id",
+        (fournisseur,),
+    ):
+        if (t["projet_id"], t["cible_id"]) != (projet_id, cible_id):
+            suivante = (t["projet_id"], t["cible_id"])
+            reelle = t
+            break
+    # 2. Sinon, la prochaine scène que la chaîne de ce projet lancera.
+    if suivante is None and _projet(projet_id)["pipeline"]:
+        for cible_type, autre, f in _elements_dans_l_ordre(projet_id):
+            if cible_type != "video" or f != fournisseur or autre == cible_id:
+                continue
+            etat, _ = etat_cible(projet_id, "video", autre)
+            if etat == FAIT:
+                continue
+            if etat == A_FAIRE:
+                suivante = (projet_id, autre)
+            break  # la chaîne s'arrête sur le premier élément non fait : pas au-delà
+    if suivante is None:
+        return None
+    fausse_tache = {
+        "projet_id": suivante[0], "id": None, "cible_type": "video", "cible_id": suivante[1],
+        "libelle": _libelle_de(suivante[0], "video", suivante[1]), "fournisseur": fournisseur,
+        # Une reprise pour diction se prépare avec SA consigne, pas avec le prompt nu.
+        "origine": reelle["origine"] if reelle is not None else "auto",
+        "consigne": reelle["consigne"] if reelle is not None else None,
+    }
+    return construire_contexte(fausse_tache, chemin_attendu(suivante[0], "video", suivante[1]))
+
+
+# --------------------------------------------------------------------------
+# Diction ratée : une reprise automatique, prononciation renforcée
+# --------------------------------------------------------------------------
+#
+# 29 novembre 2026, décision de Yacine : « relance la génération en étant plus
+# dur sur les prononciations quand ça rate ». Une vidéo coûte près d'une heure
+# chez Dreamina : la reprise a donc lieu UNE fois par scène (garde-fou en base),
+# et c'est la meilleure des deux prises qui reste en place. L'autre est gardée
+# à côté, jamais effacée.
+
+def _avec_consigne_diction(scene, court: str, consigne: str) -> str:
+    """Le prompt condensé suivi de la consigne, sans dépasser le budget du moteur."""
+    candidat = f"{court.rstrip()}\n{consigne}"
+    if len(candidat) <= condense.BUDGET or not (scene["prompt_video"] or "").strip():
+        return candidat
+    serre = condense.condenser(
+        scene["prompt_video"], scene["duree"], budget=condense.BUDGET - len(consigne) - 1
+    ).texte
+    return f"{serre.rstrip()}\n{consigne}"
+
+
+def _toutes_les_videos_sont_la(projet_id: int) -> bool:
+    return all(
+        fichiers.fichier_utilisable(l["video_path"])
+        for l in db.q("SELECT video_path FROM scenes WHERE projet_id=?", (projet_id,))
+    )
+
+
+def reprendre_pour_diction(projet_id: int, scene_id: int, constat: dict) -> int | None:
+    """Met en file l'unique reprise d'une vidéo dont la diction est à revoir."""
+    if not reglages.lire_bool("diction_reprise"):
+        return None
+    projet = _projet(projet_id)
+    if projet["archive"] or projet["statut"] in ("pause", "arrete"):
+        return None
+    if (projet["pipeline_mode"] or "") != "auto":
+        return None
+    # Chaîne éteinte : on ne reprend que si elle s'est finie d'elle-même (toutes
+    # les vidéos sont là), jamais après un « Arrêter » de ta part.
+    if not projet["pipeline"] and not _toutes_les_videos_sont_la(projet_id):
+        return None
+    taches = taches_cible(projet_id, "video", scene_id)
+    if not taches or any(t["origine"] == "diction" for t in taches):
+        return None
+    derniere = max(taches, key=lambda t: t["id"])
+    if derniere["origine"] != "auto" or derniere["statut"] != "termine":
+        return None  # une vidéo que TU as refaite ne repart jamais toute seule
+    cible = chemin_attendu(projet_id, "video", scene_id)
+    if not fichiers.fichier_utilisable(cible):
+        return None
+    s = db.q1("SELECT * FROM scenes WHERE id=?", (scene_id,))
+    repliques = [d.get("texte") or "" for d in db.charger_json(s["dialogues"], [])]
+    consigne = diction.consigne_renforcee([r for r in repliques if r.strip()], constat)
+    score = constat.get("score") or 0
+    archive = cible.with_name(
+        f"{cible.stem}_remplace_diction{round(score * 100)}_"
+        f"{time.strftime('%Y%m%d-%H%M%S')}{cible.suffix}"
+    )
+    cible.replace(archive)
+    try:
+        tache_id = demander(
+            projet_id, "video", scene_id,
+            fournisseur=derniere["fournisseur"], mode=derniere["mode"], origine="diction",
+        )
+    except (GenerationRefusee, fichiers.MelangeDeProjets) as exc:
+        archive.replace(cible)
+        db.journaliser(
+            f"Scène {s['numero']} — reprise pour diction non lancée : {exc} "
+            "La vidéo obtenue reste en place.", projet_id, "alerte")
+        return None
+    db.exec1(
+        "UPDATE taches SET consigne=?, remplace=?, score_avant=? WHERE id=?",
+        (consigne, str(archive), score, tache_id),
+    )
+    if not projet["pipeline"]:
+        db.exec1("UPDATE projets SET pipeline=1 WHERE id=?", (projet_id,))
+    db.journaliser(
+        f"Scène {s['numero']} — diction à {round(score * 100)} % : la vidéo est redemandée "
+        f"UNE fois, prononciation renforcée (« {consigne} »). La première prise est gardée "
+        f"sous {archive.name} ; la meilleure des deux restera en place.",
+        projet_id, "alerte", tache_id,
+    )
+    return tache_id
+
+
+def _choisir_la_meilleure_prise(projet_id: int, scene_id: int, constat: dict) -> bool:
+    """Après la reprise : garde en place la mieux dite des deux prises. Vrai si traité."""
+    t = db.q1(
+        "SELECT * FROM taches WHERE projet_id=? AND cible_type='video' AND cible_id=?"
+        " AND origine='diction' AND solde=0 AND statut='termine'",
+        (projet_id, scene_id),
+    )
+    if not t:
+        return False
+    db.exec1("UPDATE taches SET solde=1 WHERE id=?", (t["id"],))
+    s = db.q1("SELECT numero FROM scenes WHERE id=?", (scene_id,))
+    avant = t["score_avant"] or 0
+    apres = constat.get("score")
+    ancien = Path(t["remplace"] or "")
+    pct = lambda v: f"{round((v or 0) * 100)} %"  # noqa: E731
+    if apres is None or apres >= avant or not fichiers.fichier_utilisable(ancien):
+        suite = ("elle passe le contrôle." if constat.get("etat") == "ok"
+                 else "elle reste « à revoir » : plus rien ne repart tout seul, à toi de décider.")
+        db.journaliser(
+            f"Scène {s['numero']} — reprise pour diction : {pct(apres)} contre {pct(avant)} "
+            f"à la première prise. La nouvelle prise est gardée, {suite} "
+            f"L'ancienne reste sous {ancien.name}.",
+            projet_id, "info" if constat.get("etat") == "ok" else "alerte", t["id"])
+        return True
+    cible = chemin_attendu(projet_id, "video", scene_id)
+    ecartee = cible.with_name(
+        f"{cible.stem}_remplace_reprise{round(apres * 100)}_"
+        f"{time.strftime('%Y%m%d-%H%M%S')}{cible.suffix}"
+    )
+    cible.replace(ecartee)
+    ancien.replace(cible)
+    db.journaliser(
+        f"Scène {s['numero']} — reprise pour diction moins bonne ({pct(apres)} contre "
+        f"{pct(avant)}) : la première prise est remise en place, la reprise est gardée "
+        f"sous {ecartee.name}. Plus rien ne repart tout seul, à toi de décider.",
+        projet_id, "alerte", t["id"])
+    _enregistrer_resultat_existant(projet_id, "video", scene_id, cible)
+    return True
+
+
+def apres_diction(projet_id: int, scene_id: int, constat: dict) -> None:
+    """Suite donnée au contrôle de diction d'une vidéo qui vient d'arriver."""
+    if _choisir_la_meilleure_prise(projet_id, scene_id, constat):
+        return
+    if constat.get("etat") == "a_revoir":
+        reprendre_pour_diction(projet_id, scene_id, constat)
+
+
+def restaurer_reprises_diction_perdues(fournisseur: str) -> list[int]:
+    """Remet en place la première prise quand la reprise n'a rien donné.
+
+    Sans cela, une reprise refusée ou perdue laisserait la scène SANS vidéo, et
+    la chaîne arrêtée dessus : pire qu'avant la reprise.
+    """
+    rendues = []
+    for t in db.q(
+        "SELECT * FROM taches WHERE origine='diction' AND solde=0 AND fournisseur=?"
+        " AND remplace IS NOT NULL"
+        " AND statut NOT IN ('en_attente','en_cours','termine')",
+        (fournisseur,),
+    ):
+        if (t["statut"] == "a_verifier" and _a_envoye(t) and not _recuperations_a_vide(t)
+                and _introuvable(t) < INTROUVABLE_MAX):
+            continue  # envoyée, encore attendue chez le fournisseur
+        db.exec1("UPDATE taches SET solde=1 WHERE id=?", (t["id"],))
+        cible = chemin_attendu(t["projet_id"], "video", t["cible_id"])
+        ancien = Path(t["remplace"])
+        if not fichiers.fichier_utilisable(cible) and fichiers.fichier_utilisable(ancien):
+            ancien.replace(cible)
+            _enregistrer_resultat_existant(t["projet_id"], "video", t["cible_id"], cible)
+            db.journaliser(
+                f"{t['libelle']} — la reprise pour diction n'a pas abouti (tâche "
+                f"« {t['statut'].replace('_', ' ')} »). La première prise est remise en "
+                "place et la chaîne continue ; plus rien ne repart tout seul.",
+                t["projet_id"], "alerte", t["id"])
+        rendues.append(t["id"])
+        planifier(t["projet_id"])
+    return rendues
+
+
+def recolter_a_verifier(fournisseur: str) -> list[dict]:
+    """Relit chez le fournisseur les vidéos « à vérifier » déjà envoyées.
+
+    27 novembre 2026 : un arrêt du PC a laissé la vidéo 3 « à vérifier » alors
+    que Dreamina la calculait encore ; la chaîne restait bloquée jusqu'à un
+    clic sur « Récupérer le résultat ». Ici l'application fait ce clic elle-même :
+    une LECTURE de la page, jamais un envoi ni une régénération.
+    """
+    restaurer_reprises_diction_perdues(fournisseur)
+    if tache_active(fournisseur) is not None:
+        return []
+    if fournisseur in RELECTURE_IMAGES:
+        return _relire_les_images(fournisseur)
+    if fournisseur not in RECOLTE_AUTO:
+        return []
+    rapports = []
+    for t in videos_en_calcul(fournisseur):
+        if time.monotonic() - _derniere_recolte.get(t["id"], -1e9) < RECOLTE_INTERVALLE:
+            continue
+        _derniere_recolte[t["id"]] = time.monotonic()
+        try:
+            r = recuperer_resultat(t["projet_id"], "video", t["cible_id"], discret=True)
+        except GenerationRefusee as exc:
+            r = {"ok": False, "message": str(exc)}
+        rapports.append({"tache": t["id"], **r})
+        # Récupérée, refusée par Dreamina ou déclarée introuvable : la place est
+        # rendue, la chaîne relit où elle en est (suite, ou arrêt sur l'élément).
+        if r.get("ok") or t["id"] not in {v["id"] for v in videos_en_calcul(fournisseur)}:
+            planifier(t["projet_id"])
+    return rapports
+
+
+def _relire_les_images(fournisseur: str) -> list[dict]:
+    """Relit dans la conversation les images envoyées restées sans réponse.
+
+    28 novembre 2026 : l'image 7 de l'épisode 2 n'a reçu aucune réponse de
+    ChatGPT ; la chaîne entière s'est arrêtée quatre heures, vidéos comprises.
+    Une LECTURE, jamais un envoi : l'image arrivée en retard est rattachée ; une
+    réponse vide prouvée rend la main à la chaîne, qui renverra le prompt une fois.
+    """
+    rapports = []
+    for t in images_a_relire(fournisseur):
+        if (time.monotonic() - _derniere_recolte.get(t["id"], -1e9)
+                < RELECTURE_IMAGES_INTERVALLE):
+            continue
+        _derniere_recolte[t["id"]] = time.monotonic()
+        db.exec1("UPDATE taches SET relectures = COALESCE(relectures, 0) + 1 WHERE id=?",
+                 (t["id"],))
+        try:
+            r = recuperer_resultat(t["projet_id"], t["cible_type"], t["cible_id"], discret=True)
+        except GenerationRefusee as exc:
+            r = {"ok": False, "message": str(exc)}
+        rapports.append({"tache": t["id"], **r})
+        apres = db.q1("SELECT statut, relectures FROM taches WHERE id=?", (t["id"],))
+        fini = apres is None or apres["statut"] != "a_verifier"
+        if not fini and _relectures(apres) >= RELECTURES_MAX:
+            db.journaliser(
+                f"{t['libelle']} : {RELECTURES_MAX} relectures sans réponse de {fournisseur}. "
+                "L'application cesse d'attendre : la décision te revient. Rien n'a été renvoyé.",
+                t["projet_id"], "alerte", t["id"])
+            fini = True
+        if r.get("ok") or fini:
+            planifier(t["projet_id"])
+    return rapports
 
 
 def reessayer(tache_id: int) -> int:
@@ -830,6 +1359,20 @@ def _a_envoye(tache) -> bool:
         return True
 
 
+def _jamais_partie(tache) -> bool:
+    """Une tâche « à vérifier » dont on est SÛR que rien n'est parti.
+
+    « envoye = 0 » ne le prouve que si l'adaptateur note lui-même l'instant de
+    son envoi (SUIT_ENVOI : ChatGPT, Grok, Dreamina en mode auto). Pour les
+    autres, une attente dépassée peut laisser 0 alors que le prompt est parti :
+    dans le doute, on ne relance pas — « un délai dépassé ne relance rien ».
+    """
+    if _a_envoye(tache):
+        return False
+    outil = adaptateur(tache["fournisseur"], tache["mode"])
+    return bool(getattr(outil, "SUIT_ENVOI", False) or getattr(outil, "MARQUE_ENVOI", False))
+
+
 def _media_de(projet_id: int, cible_type: str, cible_id: int) -> str:
     """Le fichier deja rattache a cet element, ou "" s'il n'y en a pas."""
     if cible_type == "planche":
@@ -871,6 +1414,10 @@ def etat_cible(projet_id: int, cible_type: str, cible_id: int) -> tuple[str, str
 
     rates_a_blanc = 0
     for t in taches:
+        if t["statut"] == "echec" and _sans_resultat(t):
+            # La relecture a prouvé que rien n'a été produit : un renvoi est permis,
+            # un seul — le second constat est un échec ordinaire, traité plus bas.
+            continue
         if t["statut"] == "a_verifier":
             # Si la recuperation a deja ramene un media qu'on possedait deja,
             # c'est prouve : rien de neuf n'existe chez le fournisseur. Continuer
@@ -886,20 +1433,49 @@ def etat_cible(projet_id: int, cible_type: str, cible_id: int) -> tuple[str, str
                     "fournisseur : seule une régénération explicite de ta part peut "
                     "produire cet élément, et elle coûtera un crédit."
                 ))
-            if not _a_envoye(t):
-                # Rien n'est parti (connexion demandée, navigateur indisponible…) :
-                # parler de « résultat à récupérer » enverrait chercher une image
-                # qui ne peut pas exister.
+            if _jamais_partie(t):
+                # Rien n'est parti (connexion demandée, navigateur indisponible,
+                # PC éteint…) : rien à récupérer, rien de payé. La pause posée à
+                # ce moment-là a déjà demandé ton intervention ; une fois la
+                # chaîne relancée, l'élément repart comme une première fois
+                # (27/11/2026 : la vidéo 4 bloquait la chaîne après un arrêt du PC).
+                # Les essais à blanc restent plafonnés par ESSAIS_AUTO_MAX.
+                rates_a_blanc += 1
+                continue
+            if t["fournisseur"] in RECOLTE_AUTO and _introuvable(t) >= INTROUVABLE_MAX:
                 return (BLOQUE, (
-                    f"la tâche #{t['id']} s'est arrêtée AVANT tout envoi — "
-                    f"{(t['message'] or '').strip()} Rien n'a été payé : règle ce "
-                    "point, puis clique « Réessayer »."
+                    f"la tâche #{t['id']} a été notée « envoyée », mais après "
+                    f"{INTROUVABLE_MAX} relectures {t['fournisseur']} ne montre aucune "
+                    "génération à ce nom. Regarde sa page : si rien n'y tourne, clique "
+                    "« Réessayer » (ce sera une première génération) ; si la vidéo y est, "
+                    "télécharge-la puis « Importer le résultat »."
+                ))
+            if t["fournisseur"] in RECOLTE_AUTO:
+                return (ATTENTE, (
+                    f"la tâche #{t['id']} a été envoyée à {t['fournisseur']} : "
+                    "l'application suit sa page "
+                    "en continu et récupère la vidéo dès qu'elle "
+                    "est prête. Rien à faire, rien ne sera renvoyé."
+                ))
+            if (t["fournisseur"] in RELECTURE_IMAGES and t["cible_type"] != "video"
+                    and t["mode"] == "auto" and _relectures(t) < RELECTURES_MAX):
+                return (ATTENTE, (
+                    f"la tâche #{t['id']} a été envoyée à {t['fournisseur']}, qui n'a pas "
+                    "encore répondu : l'application relit la conversation toute seule "
+                    "et prendra l'image dès qu'elle y est. Rien n'est renvoyé tant "
+                    "qu'une réponse peut encore arriver."
                 ))
             return (BLOQUE, (
                 f"la tâche #{t['id']} est « à vérifier » : une génération est peut-être "
                 "allée au bout chez le fournisseur. Clique « Récupérer le résultat » — "
                 "relancer ici te ferait payer deux fois."
             ))
+        if t["statut"] == "termine" and t["id"] != taches[-1]["id"]:
+            # Une tâche plus récente porte cet élément (régénération demandée :
+            # l'ancien fichier a été mis de côté exprès). C'est elle qui dit où
+            # on en est — 27/11/2026 : la scène 3 en cours de régénération
+            # s'affichait « bloquée, fichier disparu ».
+            continue
         if t["statut"] == "termine":
             return (BLOQUE, (
                 f"la tâche #{t['id']} est terminée mais son fichier n'est plus sur le "
@@ -1057,7 +1633,7 @@ def _elements_dans_l_ordre(projet_id: int) -> list[tuple[str, int, str]]:
         if not scene["valide"]:
             continue
         elements.append(("image", scene["id"], "chatgpt"))
-        elements.append(("video", scene["id"], "grok"))
+        elements.append(("video", scene["id"], reglages.fournisseur_video()))
     elements.append(("miniature", 0, "chatgpt"))
     return elements
 
@@ -1319,6 +1895,15 @@ def demarrer_production(projet_id: int, mode: str) -> dict:
 
 def arreter_production(projet_id: int) -> None:
     db.exec1("UPDATE projets SET pipeline=0, attend_quota=0 WHERE id=?", (projet_id,))
+    # « Arrêter » vide aussi la file : une tâche qui attendait son tour (par
+    # exemple la place de Dreamina) ne doit pas partir après ton arrêt.
+    for l in db.q(
+        "SELECT id FROM taches WHERE projet_id=? AND statut='en_attente'", (projet_id,)
+    ):
+        db.exec1(
+            "UPDATE taches SET statut='annule', envoye=0, fini_le=?, message=? WHERE id=?",
+            (db.maintenant(), "Chaîne arrêtée à ta demande : jamais lancée.", l["id"]),
+        )
     db.journaliser(
         "Chaîne de production arrêtée. Les résultats obtenus sont conservés.", projet_id
     )
@@ -1351,6 +1936,16 @@ def recuperer_apres_plantage() -> list[str]:
                 ),
             )
             rapports.append(f"#{t['id']} {t['libelle']} : résultat retrouvé, aucune relance.")
+            continue
+        if t["statut"] == "en_cours" and not _a_envoye(t):
+            # Arrêtée AVANT le clic d'envoi (noté par l'adaptateur) : rien n'est
+            # parti, la tâche reprend simplement sa place dans la file.
+            db.exec1(
+                "UPDATE taches SET statut='en_attente', lance_le=NULL WHERE id=?", (t["id"],))
+            db.journaliser(
+                f"{t['libelle']} : arrêt avant tout envoi, remise dans la file (rien n'était "
+                "parti).", t["projet_id"], "info", t["id"])
+            rapports.append(f"#{t['id']} {t['libelle']} : rien n'était parti, remise en file.")
             continue
         if t["statut"] == "en_cours":
             db.exec1(
@@ -1399,7 +1994,11 @@ class Worker(threading.Thread):
     def run(self) -> None:  # pragma: no cover - boucle de fond
         while not self._arret.is_set():
             try:
+                # Avant d'envoyer autre chose : relire ce qui est peut-être
+                # déjà prêt chez le fournisseur (lecture seule, jamais d'envoi).
+                recolter_a_verifier(self.fournisseur)
                 tache = self.prochaine(self.fournisseur)
+                self._dire_l_attente()
                 if tache is None:
                     if time.monotonic() >= self._prochain_reveil:
                         self._prochain_reveil = time.monotonic() + 30
@@ -1414,10 +2013,32 @@ class Worker(threading.Thread):
                 )
                 self._arret.wait(self.intervalle)
 
+    def _dire_l_attente(self) -> None:  # pragma: no cover - boucle de fond
+        """Écrit UNE fois pourquoi une tâche en file ne part pas encore."""
+        en_calcul = videos_en_calcul(self.fournisseur)
+        if not en_calcul or tache_active(self.fournisseur) is not None:
+            self._attente_dite = None
+            return
+        suivante = db.q1(
+            "SELECT * FROM taches WHERE statut='en_attente' AND fournisseur=? ORDER BY id"
+            " LIMIT 1", (self.fournisseur,))
+        cle = (en_calcul[0]["id"], suivante["id"]) if suivante else None
+        if cle and cle != getattr(self, "_attente_dite", None):
+            db.journaliser(
+                f"{suivante['libelle']} attend son tour : {self.fournisseur} calcule encore "
+                f"« {en_calcul[0]['libelle']} » (une seule génération à la fois en illimité). "
+                "Elle partira dès que cette vidéo sera récupérée ; rien n'est envoyé d'ici là.",
+                suivante["projet_id"], "info", suivante["id"])
+        self._attente_dite = cle
+
     @staticmethod
     def prochaine(fournisseur: str | None = None) -> sqlite3.Row | None:
         if tache_active(fournisseur) is not None:
             return None  # chez ce fournisseur, une seule génération à la fois
+        if fournisseur and videos_en_calcul(fournisseur):
+            # Sa place est prise par une vidéo déjà envoyée : on la relit
+            # (recolter_a_verifier), on n'envoie rien d'autre en attendant.
+            return None
         condition = " AND t.fournisseur = ?" if fournisseur else ""
         parametres = (fournisseur,) if fournisseur else ()
         return db.q1(
@@ -1472,8 +2093,12 @@ class Worker(threading.Thread):
             db.journaliser(message, projet_id, "erreur", tache_id)
             return "echec"
 
+        # Un adaptateur qui note lui-même l'instant de l'envoi part de « rien
+        # envoyé » ; les autres gardent la supposition prudente (envoyé).
+        marque = bool(getattr(ad, "MARQUE_ENVOI", False))
         db.exec1(
-            "UPDATE taches SET statut='en_cours', lance_le=? WHERE id=?",
+            "UPDATE taches SET statut='en_cours', lance_le=?"
+            + (", envoye=0" if marque else "") + " WHERE id=?",
             (db.maintenant(), tache_id),
         )
         db.journaliser(
@@ -1490,6 +2115,17 @@ class Worker(threading.Thread):
         pool = _projet(projet_id)["comptes_de"]
         while True:
             ctx = construire_contexte(t, cible)
+            if marque:
+                def _noter_envoi(ctx=ctx) -> None:
+                    # Base ET contexte, AVANT le clic : quoi qu'il arrive ensuite
+                    # (plantage, carte qui n'apparaît pas), la tâche reste
+                    # « peut-être envoyée » et ne sera jamais renvoyée seule.
+                    db.exec1("UPDATE taches SET envoye=1 WHERE id=?", (tache_id,))
+                    ctx.envoye = True
+                ctx.sur_envoi = _noter_envoi
+            if t["cible_type"] == "video":
+                ctx.suivante = lambda: contexte_de_la_suivante(
+                    t["fournisseur"], projet_id, t["cible_id"])
             # Aucun compte de CE projet n'a de quota : on ne part pas. Sans ce
             # refus, la tâche partait sur le profil « principal » — le compte de
             # quelqu'un d'autre (une série de Laura sur le Grok de Yacine).
@@ -1514,11 +2150,20 @@ class Worker(threading.Thread):
                 # Tout le pilotage navigateur passe par son thread dédié.
                 resultat = nav.session(t["fournisseur"]).executer(ad.generer, ctx)
             except Exception as exc:
-                resultat = base.ResultatGeneration(
-                    base.A_VERIFIER,
-                    f"Interruption technique : {exc}. Vérifie chez le fournisseur si une "
-                    "génération a bien été lancée AVANT toute relance.",
-                )
+                arret = nav.ARRET.is_set() or not _projet(projet_id)["pipeline"]
+                if marque and not ctx.envoye and arret:
+                    # L'adaptateur note l'envoi avant son clic : ici, c'est sûr,
+                    # rien n'est parti. Un arrêt demandé n'est pas un raté.
+                    resultat = base.ResultatGeneration(
+                        base.REPORTE,
+                        "Arrêtée avant tout envoi (chaîne arrêtée ou navigateur fermé) : "
+                        "rien n'est parti, rien à récupérer.", rien_envoye=True)
+                else:
+                    resultat = base.ResultatGeneration(
+                        base.A_VERIFIER,
+                        f"Interruption technique : {exc}. Vérifie chez le fournisseur si une "
+                        "génération a bien été lancée AVANT toute relance.",
+                    )
             envoye = envoye or ctx.envoye
             if resultat.etat != base.QUOTA:
                 if ctx.compte_id:
@@ -1559,11 +2204,19 @@ class Worker(threading.Thread):
                 tache_id,
             )
 
-        statut = enregistrer_resultat(tache_id, resultat, cible, envoye=envoye)
+        statut = enregistrer_resultat(
+            tache_id, resultat, cible, envoye=envoye, compte_id=ctx.compte_id if ctx else 0
+        )
         if statut == base.TERMINE:
             planifier(projet_id)
         elif statut == base.QUOTA:
             _apres_quota(projet_id, t)
+        elif statut == base.REPORTE:
+            # La place n'était pas libre (ou un arrêt a coupé l'attente) : le
+            # MÊME élément reprend sa place dans l'ordre, sans compter d'essai.
+            # À l'arrêt de l'application, on ne remet rien en file.
+            if not nav.ARRET.is_set():
+                planifier(projet_id)
         elif statut == base.ECHEC and not envoye:
             # Rien n'est parti, rien n'a ete depense : la chaine reprend sur le
             # MEME element plutot que de le sauter. Elle s'arretera d'elle-meme
@@ -1577,6 +2230,25 @@ class Worker(threading.Thread):
                 "alerte",
                 tache_id,
             )
+        elif _suivie_automatiquement(t, statut, envoye) and t["cible_type"] != "video":
+            # 28/11/2026 : ChatGPT n'a pas répondu dans le délai, et la chaîne
+            # ENTIÈRE s'éteignait ici, vidéos comprises. Elle reste allumée : la
+            # conversation sera relue toute seule, l'autre fournisseur continue.
+            db.journaliser(
+                f"{t['libelle']} : {t['fournisseur']} n'a pas répondu dans le délai. La "
+                "conversation sera relue toute seule ; le reste de la chaîne continue. "
+                "Rien n'est renvoyé tant qu'une réponse peut encore arriver.",
+                projet_id, "alerte", tache_id)
+            planifier(projet_id)
+        elif _suivie_automatiquement(t, statut, envoye):
+            # La vidéo est partie et n'est pas encore prête (file d'attente du
+            # fournisseur, ou arrêt de l'application pendant l'attente) : elle
+            # sera relue toute seule, puis la chaîne continuera. 27/11/2026 : la
+            # chaîne s'éteignait ici, et ne repartait plus après la récupération.
+            db.journaliser(
+                f"{t['libelle']} est encore en calcul chez {t['fournisseur']} : elle sera "
+                "suivie en continu sur sa page, puis la chaîne "
+                "continuera d'elle-même. Rien n'est renvoyé.", projet_id, "info", tache_id)
         elif db.q1("SELECT pipeline FROM projets WHERE id=?", (projet_id,))["pipeline"]:
             db.exec1("UPDATE projets SET pipeline=0 WHERE id=?", (projet_id,))
             db.journaliser(
@@ -1736,6 +2408,10 @@ def construire_contexte(t: sqlite3.Row, cible: Path) -> base.ContexteTache:
             )
             if p and fichiers.fichier_utilisable(p["ref_path"]):
                 joints.append(Path(p["ref_path"]))
+        for chemin in _decors(s):
+            if fichiers.fichier_utilisable(chemin):
+                fichiers.verifier_appartenance(chemin, t["projet_id"], dossier)
+                joints.append(Path(chemin))
         extras = {"scene_numero": s["numero"]}
     elif t["cible_type"] == "video":
         s = db.q1("SELECT * FROM scenes WHERE id=?", (t["cible_id"],))
@@ -1751,7 +2427,25 @@ def construire_contexte(t: sqlite3.Row, cible: Path) -> base.ContexteTache:
             )
             if fichiers.fichier_utilisable(a["image_path"])
         }
+        if t["fournisseur"] == "dreamina":
+            court = (s["prompt_video_court"] or "") if "prompt_video_court" in s.keys() else ""
+            if not court.strip() and (s["prompt_video"] or "").strip():
+                # Scène importée avant le compacteur, ou champ vidé à la main :
+                # on compacte maintenant, et on le range pour que tu le voies.
+                court = condense.condenser(s["prompt_video"], s["duree"]).texte
+                db.exec1("UPDATE scenes SET prompt_video_court=? WHERE id=?", (court, s["id"]))
+            consigne = (t["consigne"] if "consigne" in t.keys() else "") or ""
+            if consigne.strip():
+                court = _avec_consigne_diction(s, court, consigne.strip())
+            extras["prompt_court"] = court
+        elif t["fournisseur"] == "grok":
+            # Grok reçoit le prompt du pack en entier, jamais la version
+            # condensée : seule la consigne d'une reprise pour diction s'ajoute.
+            consigne = (t["consigne"] if "consigne" in t.keys() else "") or ""
+            if consigne.strip():
+                extras["consigne_diction"] = consigne.strip()
         extras = {
+            **extras,
             "scene_numero": s["numero"], "version": s["version_video"],
             "images_scenes": autres,
         }
@@ -1802,7 +2496,10 @@ def construire_contexte(t: sqlite3.Row, cible: Path) -> base.ContexteTache:
         serie=projet["grok_serie"] or "",
         episode=projet["grok_episode"] or 1,
         url_chat=(
-            projet["grok_chat_url"] if t["fournisseur"] == "grok" else projet["chatgpt_chat_url"]
+            projet["grok_chat_url"] if t["fournisseur"] == "grok"
+            else (projet["dreamina_url"] if "dreamina_url" in projet.keys() else "")
+            if t["fournisseur"] == "dreamina"
+            else conversation_chatgpt(projet, actif["id"] if actif else 0)
         )
         or "",
         chat_compte=(actif.get("chat_url") or "") if actif else "",
@@ -1814,14 +2511,28 @@ def construire_contexte(t: sqlite3.Row, cible: Path) -> base.ContexteTache:
     )
 
 
-def memoriser_conversation(projet_id: int, fournisseur: str, adresse: str) -> None:
+def memoriser_conversation(
+    projet_id: int, fournisseur: str, adresse: str, compte_id: int = 0
+) -> None:
     """Garde l'adresse du chat ouvert pour cette histoire, afin d'y rester.
 
     Toutes les planches et toutes les images d'une même histoire doivent sortir
     de la même conversation ; une nouvelle histoire repart d'un chat neuf.
+    Côté ChatGPT, l'adresse est retenue au nom du compte qui l'a ouverte.
     """
+    if fournisseur == "dreamina":
+        if adresse and "workspace=" in adresse:
+            db.exec1("UPDATE projets SET dreamina_url=? WHERE id=?", (adresse, projet_id))
+        return
     if not adresse or "/c/" not in adresse:
         return
+    if fournisseur == "chatgpt" and compte_id:
+        projet = _projet(projet_id)
+        chats = _chats_chatgpt(projet)
+        if str(compte_id) not in chats:
+            chats[str(compte_id)] = adresse
+            db.exec1("UPDATE projets SET chats_chatgpt=? WHERE id=?",
+                     (json.dumps(chats), projet_id))
     colonne = "chatgpt_chat_url" if fournisseur == "chatgpt" else "grok_chat_url"
     actuelle = db.q1(f"SELECT {colonne} AS u FROM projets WHERE id=?", (projet_id,))
     if actuelle and (actuelle["u"] or "").strip():
@@ -1839,6 +2550,7 @@ def enregistrer_resultat(
     resultat: base.ResultatGeneration,
     cible: Path,
     envoye: bool = True,
+    compte_id: int = 0,
 ) -> str:
     t = db.q1("SELECT * FROM taches WHERE id=?", (tache_id,))
     if not t:
@@ -1851,7 +2563,7 @@ def enregistrer_resultat(
     # 16 novembre 2026, un envoi parti par erreur dans une vieille discussion a
     # fait retenir cette discussion comme chat de l'histoire.
     if t["fournisseur"] != "grok" or resultat.etat == base.TERMINE:
-        memoriser_conversation(projet_id, t["fournisseur"], resultat.url)
+        memoriser_conversation(projet_id, t["fournisseur"], resultat.url, compte_id)
     statut = resultat.etat
     message = resultat.message
 
@@ -1893,6 +2605,18 @@ def enregistrer_resultat(
                     )
         _enregistrer_resultat_existant(projet_id, t["cible_type"], t["cible_id"], chemin)
 
+    if statut == base.REPORTE:
+        db.exec1(
+            "UPDATE taches SET statut='annule', envoye=0, fini_le=?, message=? WHERE id=?",
+            (db.maintenant(), f"Reportée, rien envoyé : {message}", tache_id),
+        )
+        db.journaliser(
+            f"ÉTAT APRÈS — {t['libelle']} : reportée (rien envoyé, aucun essai compté) — "
+            f"{message}", projet_id, "info", tache_id,
+        )
+        db.toucher_projet(projet_id)
+        return base.REPORTE
+
     if statut == base.INTERVENTION:
         changer_statut_projet(projet_id, "pause")
         db.exec1(
@@ -1908,11 +2632,13 @@ def enregistrer_resultat(
         return "intervention"
 
     db.exec1(
-        "UPDATE taches SET statut=?, fini_le=?, resultat_path=?, message=? WHERE id=?",
+        "UPDATE taches SET statut=?, fini_le=?, resultat_path=?, refus_contenu=?, message=?"
+        " WHERE id=?",
         (
             statut,
             db.maintenant(),
             str(resultat.chemin or ""),
+            1 if resultat.refus_contenu else 0,
             (f"{message} {resultat.instruction}".strip() + (" [SIMULATION]" if resultat.simulation else "")),
             tache_id,
         ),

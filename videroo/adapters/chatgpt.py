@@ -13,6 +13,7 @@ class AdaptateurChatGPT(base.Adaptateur):
     #: Lectures identiques d'affilée avant de déclarer une image posée.
     LECTURES_POUR_SE_POSER = 3
     nom = "chatgpt-auto"
+    SUIT_ENVOI = True
 
     def generer(self, ctx: base.ContexteTache) -> base.ResultatGeneration:
         depart = time.monotonic()
@@ -51,51 +52,11 @@ class AdaptateurChatGPT(base.Adaptateur):
         marqueur = (ctx.extras.get("marqueur") or "").strip()
         bornes = list(ctx.extras.get("autres_marqueurs") or [])
 
-        avant = self._images_stables(page, sel, ctx)
-        # Tout de suite, pendant que ces adresses blob: valent encore quelque
-        # chose : joindre un fichier et envoyer le prompt font re-rendre la
-        # galerie, et une adresse périmée ne se lit plus.
-        deja_vues = self._empreintes(page, avant)
-        # Combien de fois ce prompt est DÉJÀ affiché (un renvoi de la même scène
-        # le répète). Un refus ne compte que sous un exemplaire NOUVEAU : juste
-        # après l'envoi, tant que notre message n'est pas encore affiché, ce qui
-        # suit l'ancien exemplaire est la réponse d'hier (« dans 41 minutes »),
-        # pas celle d'aujourd'hui.
-        minimum = 0
-        if marqueur:
-            deja = navigateur.apres_notre_message(page, marqueur, bornes, None, ctx.prompt)
-            minimum = (deja or {}).get("occurrences", 0) + 1
-        # Les médias déjà rangés dans le projet ne sont jamais le résultat : ils
-        # s'ajoutent au repère. Sans repère lisible on ne le fabrique pas avec
-        # eux, pour que le refus « empreintes illisibles » reste possible.
-        connues = set(ctx.extras.get("connues") or {})
-        repere = (deja_vues | connues) if (deja_vues or not avant) else deja_vues
-
-        if ctx.fichiers_joints:
-            manquants = [str(c) for c in ctx.fichiers_joints if not Path(c).exists()]
-            if manquants:
-                return base.ResultatGeneration(
-                    base.ECHEC,
-                    f"Fichiers de référence absents : {manquants}. Rien n'a été envoyé.",
-                )
-            joint, detail = navigateur.joindre_fichiers(
-                page, sel.get("champ_fichier", []), [Path(c) for c in ctx.fichiers_joints]
-            )
-            if not joint:
-                return base.ResultatGeneration(
-                    base.ECHEC,
-                    "Impossible de joindre les images de référence. Aucun prompt "
-                    f"envoyé, aucun quota consommé. Motif : {detail}",
-                    instruction="Répare le sélecteur « champ_fichier » dans Admin > "
-                    "Sélecteurs, ou passe en mode assisté.",
-                )
-            ctx.journaliser(
-                f"{len(ctx.fichiers_joints)} image(s) de référence jointe(s) via "
-                f"{detail} : " + ", ".join(Path(c).name for c in ctx.fichiers_joints)
-            )
-            time.sleep(3)  # laisser l'envoi des pieces jointes se terminer
-            chrono("références jointes")
-
+        # Attendre AVANT de relever les images déjà là. Le 19 novembre 2026
+        # (Secret Pets, épisode 9), le relevé se faisait avant cette attente :
+        # la 2ᵉ prise de la scène 4, arrivée pendant qu'on attendait, a été
+        # prise pour l'image de la scène 5, 3 s après l'envoi — puis la vraie
+        # image de la scène 5 pour la 6, et ainsi de suite jusqu'à la miniature.
         # ChatGPT écrit souvent encore sa phrase après l'image précédente. Tant que
         # c'est le cas, le bouton d'envoi est un bouton « Stop » : le prompt ne part
         # pas (constaté le 10 novembre 2026, scène 2 jamais reçue). On attend qu'il
@@ -127,6 +88,62 @@ class AdaptateurChatGPT(base.Adaptateur):
                     "arrêtera la réponse figée puis enverra le prompt une fois.",
                     url=page.url,
                 )
+        avant = self._images_stables(page, sel, ctx)
+        # Tout de suite, pendant que ces adresses blob: valent encore quelque
+        # chose : joindre un fichier et envoyer le prompt font re-rendre la
+        # galerie, et une adresse périmée ne se lit plus.
+        deja_vues = self._empreintes(page, avant)
+        # Combien de fois ce prompt est DÉJÀ affiché (un renvoi de la même scène
+        # le répète). Un refus ne compte que sous un exemplaire NOUVEAU : juste
+        # après l'envoi, tant que notre message n'est pas encore affiché, ce qui
+        # suit l'ancien exemplaire est la réponse d'hier (« dans 41 minutes »),
+        # pas celle d'aujourd'hui.
+        minimum = 0
+        if marqueur:
+            deja = navigateur.apres_notre_message(page, marqueur, bornes, None, ctx.prompt)
+            minimum = (deja or {}).get("occurrences", 0) + 1
+        # Les médias déjà rangés dans le projet ne sont jamais le résultat : ils
+        # s'ajoutent au repère. Sans repère lisible on ne le fabrique pas avec
+        # eux, pour que le refus « empreintes illisibles » reste possible.
+        connues = set(ctx.extras.get("connues") or {})
+        repere = (deja_vues | connues) if (deja_vues or not avant) else deja_vues
+
+        restes = navigateur.pieces_dans_la_saisie(page, sel.get("zone_saisie", []), retirer=True)
+        if restes:
+            return base.ResultatGeneration(
+                base.ECHEC,
+                f"{len(restes)} fichier(s) d'un essai précédent sont restés dans la zone de "
+                f"saisie de ChatGPT ({', '.join(restes[:6])}) et partiraient avec ce prompt. "
+                "Rien n'a été envoyé.",
+                instruction="Retire ces fichiers de la zone de saisie (croix sur chaque "
+                "vignette), puis clique « Réessayer ».",
+                url=page.url,
+            )
+        if ctx.fichiers_joints:
+            manquants = [str(c) for c in ctx.fichiers_joints if not Path(c).exists()]
+            if manquants:
+                return base.ResultatGeneration(
+                    base.ECHEC,
+                    f"Fichiers de référence absents : {manquants}. Rien n'a été envoyé.",
+                )
+            joint, detail = navigateur.joindre_fichiers(
+                page, sel.get("champ_fichier", []), [Path(c) for c in ctx.fichiers_joints]
+            )
+            if not joint:
+                return base.ResultatGeneration(
+                    base.ECHEC,
+                    "Impossible de joindre les images de référence. Aucun prompt "
+                    f"envoyé, aucun quota consommé. Motif : {detail}",
+                    instruction="Répare le sélecteur « champ_fichier » dans Admin > "
+                    "Sélecteurs, ou passe en mode assisté.",
+                )
+            ctx.journaliser(
+                f"{len(ctx.fichiers_joints)} image(s) de référence jointe(s) via "
+                f"{detail} : " + ", ".join(Path(c).name for c in ctx.fichiers_joints)
+            )
+            time.sleep(3)  # laisser l'envoi des pieces jointes se terminer
+            chrono("références jointes")
+
         navigateur.fermer_surcouches(page)
         saisi, pourquoi = navigateur.saisir(page, sel.get("zone_saisie", []), ctx.prompt)
         if not saisi:
@@ -140,8 +157,16 @@ class AdaptateurChatGPT(base.Adaptateur):
             )
 
         envoye, comment = navigateur.envoyer(
-            page, sel.get("zone_saisie", []), sel.get("bouton_envoyer", [])
+            page, sel.get("zone_saisie", []), sel.get("bouton_envoyer", []), len(ctx.prompt)
         )
+        if not envoye and marqueur:
+            # La zone ne s'est pas vidée à temps, mais le message est peut-être
+            # déjà dans la conversation : c'est lui qui fait foi. Le déclarer
+            # « non envoyé » laissait partir l'élément suivant pendant que
+            # ChatGPT dessinait encore celui-ci.
+            apres = navigateur.apres_notre_message(page, marqueur, bornes, None, ctx.prompt)
+            if apres and apres.get("occurrences", 0) >= max(1, minimum):
+                envoye, comment = True, "message affiché dans la conversation"
         if not envoye:
             return base.ResultatGeneration(
                 base.ECHEC,
@@ -166,7 +191,8 @@ class AdaptateurChatGPT(base.Adaptateur):
             "c'est la suivante qui sera récupérée."
         )
         nouvelle, souci = self._attendre_image(
-            page, sel, avant, delai, repere, marqueur, bornes, ctx.prompt, minimum
+            page, sel, avant, delai, repere, marqueur, bornes, ctx.prompt, minimum,
+            journal=ctx.journaliser,
         )
         if nouvelle is None and not souci and self._repond_encore(page, sel):
             # Une image lente n'est pas une image perdue : tant que ChatGPT montre
@@ -177,7 +203,8 @@ class AdaptateurChatGPT(base.Adaptateur):
                 f"{delai} s, rien n'est renvoyé."
             )
             nouvelle, souci = self._attendre_image(
-                page, sel, avant, delai, repere, marqueur, bornes, ctx.prompt, minimum
+                page, sel, avant, delai, repere, marqueur, bornes, ctx.prompt, minimum,
+                journal=ctx.journaliser,
             )
         chrono("fin de l'attente de l'image")
         if nouvelle is None and souci.startswith(self.REFUS):
@@ -188,6 +215,21 @@ class AdaptateurChatGPT(base.Adaptateur):
                 base.QUOTA,
                 f"ChatGPT a refusé la demande sur « {ctx.compte_libelle} » : "
                 f"{souci[len(self.REFUS):]} Aucune image n'a été produite.",
+                url=page.url,
+            )
+        if nouvelle is None and souci.startswith(self.MODERATION):
+            # Refus de contenu : changer de compte pour le contourner serait
+            # tricher, et renvoyer le même prompt risque le même refus. Rien
+            # n'est relancé : c'est à toi de décider.
+            return base.ResultatGeneration(
+                base.ECHEC,
+                f"ChatGPT a refusé cette demande (règles de contenu) : "
+                f"{souci[len(self.MODERATION):]} Aucune image n'a été produite, il n'y a "
+                "rien à récupérer, et rien n'a été relancé.",
+                instruction="Renvoyer le même prompt risque fort le même refus. Adapte "
+                "le prompt (ou les images jointes) dans l'onglet Scènes, puis clique "
+                "« Réessayer » — ou dépose une image faite à la main.",
+                refus_contenu=True,
                 url=page.url,
             )
         if nouvelle is None:
@@ -324,6 +366,17 @@ class AdaptateurChatGPT(base.Adaptateur):
                         "image n'a été produite : il n'y a rien à récupérer.",
                         url=page.url,
                     )
+                moderation = self._moderation_dans(reponse.get("texte") or "", sel)
+                if moderation:
+                    return base.ResultatGeneration(
+                        base.ECHEC,
+                        f"ChatGPT a refusé ce prompt (règles de contenu) : {moderation} "
+                        "Aucune image n'a été produite : il n'y a rien à récupérer.",
+                        instruction="Adapte le prompt dans l'onglet Scènes, puis clique "
+                        "« Réessayer » — ou dépose une image faite à la main.",
+                        refus_contenu=True,
+                        url=page.url,
+                    )
                 return base.ResultatGeneration(
                     base.A_VERIFIER,
                     "Ton prompt est bien dans la conversation, mais ChatGPT n'a "
@@ -331,6 +384,7 @@ class AdaptateurChatGPT(base.Adaptateur):
                     "une image d'une autre scène.",
                     instruction="Clique « Réessayer » pour renvoyer le prompt une fois.",
                     url=page.url,
+                    sans_resultat=True,
                 )
             presentes = dans_la_reponse
             ancree = " dans la réponse à ton prompt"
@@ -462,10 +516,19 @@ class AdaptateurChatGPT(base.Adaptateur):
     #: Préfixe du motif rendu par l'attente quand ChatGPT a refusé.
     REFUS = "refus : "
 
+    #: Préfixe du motif rendu par l'attente quand ChatGPT a refusé le contenu.
+    MODERATION = "moderation : "
+
     @staticmethod
     def _refus_dans(texte: str, sel) -> str:
         """La phrase de refus de ChatGPT trouvée dans `texte`, citée telle quelle, ou ""."""
         cite = navigateur.citer_refus(texte, sel.get("refus_quota", []))
+        return f"« {cite} »" if cite else ""
+
+    @staticmethod
+    def _moderation_dans(texte: str, sel) -> str:
+        """Le refus de contenu de ChatGPT trouvé dans `texte`, cité tel quel, ou ""."""
+        cite = navigateur.citer_refus(texte, sel.get("refus_moderation", []))
         return f"« {cite} »" if cite else ""
 
     def _refus_dans_la_reponse(
@@ -482,11 +545,44 @@ class AdaptateurChatGPT(base.Adaptateur):
             return ""
         return self._refus_dans(reponse.get("texte") or "", sel)
 
+    def _moderation_dans_la_reponse(
+        self, page, sel, marqueur: str, bornes: list[str], prompt: str = "",
+        minimum: int = 0,
+    ) -> str:
+        """Refus de contenu écrit par ChatGPT APRÈS notre message, cité, ou ""."""
+        reponse = navigateur.apres_notre_message(
+            page, marqueur, bornes, sel.get("images_reponse", []), prompt
+        )
+        if not reponse or reponse.get("occurrences", 0) < minimum or reponse.get("images"):
+            return ""
+        return self._moderation_dans(reponse.get("texte") or "", sel)
+
+    def _hors_de_notre_reponse(
+        self, page, sel, adresse: str, marqueur: str, bornes: list[str],
+        prompt: str = "", minimum: int = 0,
+    ) -> bool:
+        """Vrai si l'image est sûrement HORS de la réponse à notre message.
+
+        Faux quand elle y est — et aussi quand on ne peut pas le savoir (pas de
+        marqueur, ou notre message illisible) : l'empreinte reste alors le seul
+        garde-fou, comme avant.
+        """
+        if not marqueur:
+            return False
+        reponse = navigateur.apres_notre_message(
+            page, marqueur, bornes, sel.get("images_reponse", []), prompt
+        )
+        if reponse is None:
+            return False
+        if reponse.get("occurrences", 0) < minimum:
+            return True  # notre nouveau message n'est même pas encore affiché
+        return adresse not in set(reponse.get("images") or [])
+
     def _attendre_image(
         self, page, sel, avant: list[str], delai: int,
         deja_vues: set[str] | None = None,
         marqueur: str = "", bornes: list[str] | None = None, prompt: str = "",
-        minimum: int = 0,
+        minimum: int = 0, journal=None,
     ) -> tuple[str | None, str]:
         """Attend une image dont le CONTENU est nouveau, et rend (adresse, motif).
 
@@ -528,18 +624,45 @@ class AdaptateurChatGPT(base.Adaptateur):
         fin = time.time() + delai
         tour = 0
         candidate: tuple[str, str, int] | None = None
+        vu_moderation = ""
         while time.time() < fin:
             if navigateur.ARRET.is_set():
                 return None, "Videroo s'est arrêté pendant l'attente"
             trouvee, candidate = self._image_au_contenu_neuf(page, sel, deja_vues, candidate)
-            if trouvee:
+            if trouvee and not self._hors_de_notre_reponse(
+                page, sel, trouvee, marqueur, bornes or [], prompt, minimum
+            ):
                 return trouvee, ""
+            if trouvee:
+                # Une image neuve, mais posée AILLEURS que sous notre message :
+                # la prise en retard d'une demande précédente. Elle rejoint le
+                # repère, et l'attente continue dans le même délai.
+                empreinte = self._empreinte(page, trouvee)
+                if empreinte:
+                    deja_vues = deja_vues | {empreinte}
+                if journal is not None:
+                    journal(
+                        "Une image est arrivée, mais pas dans la réponse à ce prompt "
+                        "(prise en retard d'une demande précédente) : elle est "
+                        "écartée, l'attente continue. Rien n'a été renvoyé."
+                    )
             if tour % 4 == 0 and marqueur:
                 refus = self._refus_dans_la_reponse(
                     page, sel, marqueur, bornes or [], prompt, minimum
                 )
                 if refus:
                     return None, self.REFUS + refus
+                # Refus de contenu : seulement quand ChatGPT a fini de répondre,
+                # et lu deux contrôles de suite — « je ne peux pas faire
+                # exactement ça, voici une variante » finit parfois en image.
+                moderation = ""
+                if not self._repond_encore(page, sel):
+                    moderation = self._moderation_dans_la_reponse(
+                        page, sel, marqueur, bornes or [], prompt, minimum
+                    )
+                if moderation and moderation == vu_moderation:
+                    return None, self.MODERATION + moderation
+                vu_moderation = moderation
             tour += 1
             time.sleep(1.2)
 
@@ -556,7 +679,9 @@ class AdaptateurChatGPT(base.Adaptateur):
         candidate = None
         for _ in range(self.LECTURES_POUR_SE_POSER + 2):
             trouvee, candidate = self._image_au_contenu_neuf(page, sel, deja_vues, candidate)
-            if trouvee:
+            if trouvee and not self._hors_de_notre_reponse(
+                page, sel, trouvee, marqueur, bornes or [], prompt, minimum
+            ):
                 return trouvee, "page rechargée"
             page.wait_for_timeout(600)
         return None, ""

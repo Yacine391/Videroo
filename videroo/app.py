@@ -9,13 +9,14 @@ from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
+                               Response)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import (__version__, comptes, config, db, fichiers, media, parser_v6,
                reglages, ressources, runner, services)
-from .adapters import navigateur, registre, selecteurs
+from .adapters import ecran, navigateur, registre, selecteurs
 from .adapters.registre import MODES
 
 RACINE = Path(__file__).resolve().parent
@@ -50,6 +51,15 @@ async def cycle(app: FastAPI):
 
 app = FastAPI(title="Videroo", version=__version__, lifespan=cycle)
 app.mount("/static", StaticFiles(directory=str(RACINE / "static")), name="static")
+
+
+def moteur_video() -> str:
+    """Le nom affiché du site qui fait les vidéos (réglage « fournisseur_video »)."""
+    return {"dreamina": "Dreamina"}.get(reglages.fournisseur_video(), "Grok")
+
+
+# Les gabarits nomment le moteur vidéo en service au lieu d'écrire « Grok » en dur.
+gabarits.env.globals["moteur_video"] = moteur_video
 
 
 def empreinte_style() -> str:
@@ -356,6 +366,7 @@ def page_generations(request: Request, projet_id: int):
             "navigateur": navigateur.session().etat(),
             "regles_grok": ressources.regles_grok(),
             "mode_defaut": db.reglage("mode_defaut", "assiste"),
+            "fournisseur_video": reglages.fournisseur_video(),
             "production": runner.etat_production(projet_id),
         },
     )
@@ -417,7 +428,7 @@ def demarrer_production(projet_id: int, mode: str = Form("auto")):
             arret or "Chaîne lancée, mais rien à produire pour l'instant.",
         )
     rappel = (
-        " Connecte-toi à ChatGPT et à Grok dans la fenêtre qui vient de s'ouvrir si ce"
+        f" Connecte-toi à ChatGPT et à {moteur_video()} dans la fenêtre qui vient de s'ouvrir si ce"
         " n'est pas déjà fait."
         if mode == "auto"
         else ""
@@ -457,7 +468,7 @@ def partie_suivante(projet_id: int):
         )
     return retour(
         f"/projets/{suite['id']}",
-        f"Partie {suite['episode']} prête : mêmes chats ChatGPT et Grok, "
+        f"Partie {suite['episode']} prête : mêmes espaces ChatGPT et {moteur_video()}, "
         f"{suite['planches']} planche(s) reprise(s). Colle son pack ci-dessous. "
         "Rien n'a été lancé.",
     )
@@ -1387,15 +1398,26 @@ def page_atelier(request: Request, projet_id: int):
             "serie": services.serie_du_projet(projet_id),
             "navigateur": navigateur.session().etat(),
             "mode_defaut": reglages.lire("mode_defaut"),
+            "fournisseur_video_nom": moteur_video(),
         },
     )
 
 
 @app.get("/local/projets/{projet_id}/fil")
-def api_fil(projet_id: int):
+def api_fil(projet_id: int, page: str = ""):
     """État complet de l'atelier, relu en boucle par la page sans la recharger."""
     try:
-        return services.fil_production(projet_id)
+        fil = services.fil_production(projet_id)
+        if page != fil["empreinte_page"]:
+            # Un onglet ouvert AVANT une mise à jour tourne avec l'ancien script,
+            # qui ne sait pas qu'il est périmé (27/11/2026 : « GROK » et « Rien en
+            # attente » affichés pendant des heures). Il se recharge quand le fil
+            # cite un élément absent de sa page : on lui en cite un.
+            fil["planches"] = fil["planches"] + [{
+                "cle": "page-a-recharger", "genre": "planche", "id": 0,
+                "fournisseur": "chatgpt", "titre": "", "detail": "", "media": "",
+                "etat": "termine", "message": "", "tache_id": 0}]
+        return fil
     except services.ErreurMetier as exc:
         return JSONResponse({"erreur": str(exc)}, status_code=404)
 
@@ -1436,13 +1458,23 @@ def _lancer_la_chaine(projet_id: int, mode: str) -> dict:
         return {"ok": False, "message": str(exc) + refus}
     if not resultat.get("taches"):
         arret = runner.phrase_des_blocages(resultat.get("etat") or {})
+        if not arret:
+            # Rien de NOUVEAU à mettre en file ne veut pas dire « rien à produire » :
+            # une génération tourne peut-être déjà, ou une vidéo envoyée est attendue.
+            en_route = [t["libelle"] for t in runner.taches_actives()
+                        if t["projet_id"] == projet_id]
+            en_route += [t["libelle"] for f in runner.RECOLTE_AUTO
+                         for t in runner.videos_en_calcul(f) if t["projet_id"] == projet_id]
+            if en_route:
+                arret = ("Chaîne en marche : " + ", ".join(en_route) + " — en cours chez le "
+                         "fournisseur. La suite partira dans l'ordre, sans autre clic.")
         return {
             "ok": True,
             "message": (arret or "Chaîne lancée, mais rien à produire pour l'instant.")
             + refus,
         }
     combien = len(resultat["taches"])
-    ensemble = " (ChatGPT et Grok en parallèle)" if combien > 1 else ""
+    ensemble = f" (ChatGPT et {moteur_video()} en parallèle)" if combien > 1 else ""
     return {
         "ok": True,
         "message": (
@@ -1471,7 +1503,9 @@ def _executer_action(projet_id: int, corps: dict) -> dict:
     mode = corps.get("mode") or reglages.lire("mode_defaut")
     genre = corps.get("genre") or ""
     cible_id = int(corps.get("cible_id") or 0)
-    fournisseur = corps.get("fournisseur") or ("grok" if genre == "video" else "chatgpt")
+    fournisseur = corps.get("fournisseur") or (
+        reglages.fournisseur_video() if genre == "video" else "chatgpt"
+    )
 
     try:
         if action == "lancer":
@@ -1522,7 +1556,7 @@ def _executer_action(projet_id: int, corps: dict) -> dict:
 
 @app.get("/projets/{projet_id}/telecharger/scene/{scene_id}")
 def telecharger_une_video(projet_id: int, scene_id: int):
-    """La vidéo brute d'une scène, telle que Grok l'a rendue."""
+    """La vidéo brute d'une scène, telle que le moteur vidéo l'a rendue."""
     try:
         chemin, nom = services.video_a_telecharger(projet_id, scene_id)
     except (services.ErreurMetier, fichiers.MelangeDeProjets) as exc:
@@ -1549,6 +1583,58 @@ def telecharger_la_miniature(projet_id: int):
         return retour(f"/projets/{projet_id}/atelier", err=str(exc))
     genre, _ = mimetypes.guess_type(chemin.name)
     return FileResponse(chemin, filename=nom, media_type=genre or "image/png")
+
+
+# --------------------------------------------------------------------------
+# Voir le navigateur de l'application, en direct, sans y toucher
+# --------------------------------------------------------------------------
+
+@app.get("/navigateur/vue.jpg")
+def navigateur_vue_image():
+    """Une photo de l'écran à part où travaille le Chrome de l'application.
+
+    Lecture seule : on regarde l'écran, on ne touche ni à la page ni à la
+    génération en cours.
+    """
+    import subprocess
+
+    affichage = ecran.etat().get("affichage") or ""
+    if not ecran.actif() or not affichage:
+        return JSONResponse({"erreur": "Le navigateur de l'application est fermé."},
+                            status_code=404)
+    prise = subprocess.run(
+        [media.chemin_outil("ffmpeg"), "-hide_banner", "-loglevel", "error", "-f", "x11grab",
+         "-i", affichage, "-frames:v", "1", "-q:v", "3", "-f", "image2", "-c:v", "mjpeg", "-"],
+        capture_output=True, timeout=15)
+    if prise.returncode != 0 or not prise.stdout:
+        return JSONResponse({"erreur": "Capture impossible."}, status_code=503)
+    return Response(prise.stdout, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/navigateur/vue", response_class=HTMLResponse)
+def navigateur_vue():
+    return HTMLResponse("""<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<title>Navigateur de Videroo — en direct</title>
+<style>body{margin:0;background:#0c0f14;color:#cfd6e4;font:14px system-ui,sans-serif}
+header{padding:10px 16px;display:flex;gap:16px;align-items:center;border-bottom:1px solid #232a38}
+img{display:block;max-width:100%;margin:0 auto}a{color:#8fb8ff}</style></head><body>
+<header><strong>Le Chrome que pilote Videroo — en direct</strong>
+<span id="etat">…</span><span>Lecture seule : tu regardes, rien n'est modifié.</span>
+<a href="javascript:history.back()">Retour</a></header>
+<img id="vue" alt="écran du navigateur de l'application">
+<script>
+const vue = document.getElementById('vue'), etat = document.getElementById('etat');
+function relire() {
+  const image = new Image();
+  image.onload = () => { vue.src = image.src; etat.textContent = 'image de ' + new Date().toLocaleTimeString();
+                         setTimeout(relire, 1500); };
+  image.onerror = () => { etat.textContent = "navigateur fermé pour le moment, nouvel essai…";
+                          setTimeout(relire, 4000); };
+  image.src = '/navigateur/vue.jpg?t=' + Date.now();
+}
+relire();
+</script></body></html>""")
 
 
 @app.get("/api/sante")

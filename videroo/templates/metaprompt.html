@@ -52,7 +52,7 @@ choisit à la création du projet : c'est lui qui décide du métaprompt à copi
     <li>Colle le pack complet dans l'onglet Histoire du projet.</li>
   </ol>
   <p class="mono">Les trois types suivent ensuite exactement la même chaîne : planches de référence,
-  puis pour chaque scène son image dans ChatGPT et sa vidéo dans Grok, puis la miniature.</p>
+  puis pour chaque scène son image dans ChatGPT et sa vidéo dans {{ moteur_video() }}, puis la miniature.</p>
   {% if projets %}
   <p class="mono">Projets prêts à recevoir un pack :
     {% for p in projets %}<a href="/projets/{{ p.id }}/histoire">{{ p.titre or p.nom }}</a>{% if not loop.last %} · {% endif %}{% endfor %}

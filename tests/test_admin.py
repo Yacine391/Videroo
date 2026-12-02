@@ -81,7 +81,7 @@ class TestComptes(unittest.TestCase):
         comptes.assurer_comptes_par_defaut()
 
     def test_sites_connus(self):
-        self.assertEqual(set(comptes.SITES), {"chatgpt", "grok"})
+        self.assertEqual(set(comptes.SITES), {"chatgpt", "grok", "dreamina"})
 
     def test_adresse_par_defaut_puis_personnalisee(self):
         self.assertIn("chatgpt", comptes.url_site("chatgpt"))
@@ -96,7 +96,7 @@ class TestComptes(unittest.TestCase):
 
     def test_tableau_groupe_par_site(self):
         tableau = comptes.tableau()
-        self.assertEqual(set(tableau), {"chatgpt", "grok"})
+        self.assertEqual(set(tableau), {"chatgpt", "grok", "dreamina"})
         for lignes in tableau.values():
             self.assertTrue(lignes)
             for ligne in lignes:

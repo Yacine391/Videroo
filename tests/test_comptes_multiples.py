@@ -517,7 +517,10 @@ class TestIsolationDesProfils(BaseComptes):
         self.assertNotEqual(apres["profil"], config.PROFIL_PRINCIPAL)
         self.assertEqual(apres["partage_avec"], [])
         self.assertTrue(config.chemin_profil(apres["profil"]).is_dir())
-        self.assertEqual(comptes.liste("grok")[0]["partage_avec"], [])
+        # Grok ne partage plus rien avec ChatGPT (Dreamina, lui, reste sur le
+        # profil historique à la première installation).
+        self.assertFalse([n for n in comptes.liste("grok")[0]["partage_avec"]
+                          if n.startswith("ChatGPT")])
 
     def test_detacher_sans_copie_laisse_un_profil_vierge(self):
         source = config.chemin_profil(config.PROFIL_PRINCIPAL)

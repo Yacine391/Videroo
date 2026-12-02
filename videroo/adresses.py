@@ -2,13 +2,15 @@
 
 Une adresse de conversation decide de tout le reste : si le prompt part dans TA
 conversation ou dans un chat neuf, et si la serie a deja ete annoncee la ou on
-ecrit. Grok en a deux formes, et elles ne se ressemblent pas :
+ecrit. Grok en a trois formes, et elles ne se ressemblent pas :
 
     https://grok.com/c/<identifiant>
     https://grok.com/imagine/agent/<agent>?conversation=<identifiant>
+    https://grok.com/project/<projet>?chat=<identifiant>
 
-Dans la seconde, ce qui identifie la conversation est dans la QUESTION de
-l'adresse, pas dans son chemin. Comparer les chemins seuls y confondrait deux
+La troisieme est celle d'un chat range dans un projet Grok (le dossier
+« Video », releve le 30 novembre 2026). Dans les deux dernieres, ce qui
+identifie la conversation est dans la QUESTION de l'adresse, pas dans son chemin. Comparer les chemins seuls y confondrait deux
 conversations differentes du meme agent, et un prompt partirait au mauvais
 endroit sans que rien ne s'en plaigne.
 """
@@ -22,8 +24,10 @@ from urllib.parse import parse_qsl, urlsplit
 # que les distinguer a tort ne coute qu'une annonce de serie repetee une fois.
 PARAMETRES_VOLATILS = {"rid"}
 
-# Le parametre qui porte l'identifiant dans les adresses « /imagine/agent/… ».
+# Les parametres qui portent l'identifiant : « conversation » dans les adresses
+# « /imagine/agent/… », « chat » dans celles d'un projet (« /project/… »).
 PARAMETRE_CONVERSATION = "conversation"
+PARAMETRES_CONVERSATION = {PARAMETRE_CONVERSATION: "", "chat": "/project/"}
 
 
 def _cle(adresse: str) -> tuple:
@@ -53,13 +57,16 @@ def est_une_conversation(adresse: str) -> bool:
     « https://grok.com/ » ouvre une conversation differente a chaque fois : la
     retenir comme chat dedie reviendrait a n'en avoir aucun, et les regles
     seraient comptees comme installees dans un chat introuvable. On exige donc
-    une adresse qui nomme la conversation, sous l'une des deux formes connues.
+    une adresse qui nomme la conversation, sous l'une des formes connues.
+    « ?chat=… » ne compte que dans un projet : ailleurs ce mot ne designe rien.
     """
     decoupe = urlsplit((adresse or "").strip())
     chemin = decoupe.path
     if "/c/" in chemin and chemin.split("/c/", 1)[1].strip("/"):
         return True
     for nom, valeur in parse_qsl(decoupe.query, keep_blank_values=True):
-        if nom == PARAMETRE_CONVERSATION and valeur.strip():
+        if nom in PARAMETRES_CONVERSATION and valeur.strip() and (
+            PARAMETRES_CONVERSATION[nom] in chemin
+        ):
             return True
     return False

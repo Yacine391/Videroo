@@ -11,11 +11,11 @@
     <form method="post" action="/projets/nouveau" style="margin-bottom:14px">
       <input type="hidden" name="comptes_de" value="{{ p }}">
       <button type="submit" style="width:100%">Nouvel épisode « {{ serie.nom }} » — épisode {{ (serie.episode or 0) + 1 }} (comptes de {{ p }})</button>
-      <p class="mono" style="margin:6px 0 0">Tout est déjà réglé : chat ChatGPT, chat Grok, planches dans le chat, série et numéro.</p>
+      <p class="mono" style="margin:6px 0 0">Tout est déjà réglé : chat ChatGPT, espace {{ moteur_video() }}, planches dans le chat, série et numéro.</p>
     </form>
     {% endfor %}
     <form method="post" action="/projets/nouveau">
-      <label for="nom">Nom du projet (sert au dossier et à la série Grok)</label>
+      <label for="nom">Nom du projet (sert au dossier et au nom de la série)</label>
       <input type="text" id="nom" name="nom" placeholder="Ex. La Clé du Gymnase" required>
       <label for="type_histoire" style="margin-top:12px">Type d'histoire (choisit le métaprompt à utiliser)</label>
       <select id="type_histoire" name="type_histoire">
@@ -23,7 +23,7 @@
         <option value="{{ cle }}" {{ 'selected' if cle == type_defaut }}>{{ libelle }}</option>
         {% endfor %}
       </select>
-      <label for="comptes_de" style="margin-top:12px">Comptes ChatGPT et Grok à utiliser</label>
+      <label for="comptes_de" style="margin-top:12px">Comptes ChatGPT et {{ moteur_video() }} à utiliser</label>
       <select id="comptes_de" name="comptes_de">
         <option value="">Rotation (mes comptes)</option>
         {% for p in proprietaires %}<option value="{{ p }}">Comptes de {{ p }}</option>{% endfor %}
@@ -71,7 +71,7 @@
       <input type="hidden" name="retour_vers" value="/">
       <button type="submit" class="doux petit">Ouvrir le navigateur dédié</button>
     </form>
-    <p class="mono">Connecte-toi manuellement à ChatGPT et Grok une seule fois dans ce profil.</p>
+    <p class="mono">Connecte-toi manuellement à ChatGPT et {{ moteur_video() }} une seule fois dans ce profil.</p>
   </div>
 </div>
 

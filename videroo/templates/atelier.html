@@ -8,7 +8,7 @@
          data-id="{{ e.id }}" data-fournisseur="{{ e.fournisseur }}"
          {% if e.genre in ('planche', 'miniature') %}data-depot="{{ e.genre }}:{{ e.id or 0 }}" data-projet="{{ d.projet.id }}"{% endif %}>
   <header>
-    <span class="source {{ e.fournisseur }}">{{ 'ChatGPT' if e.fournisseur == 'chatgpt' else 'Grok' }}</span>
+    <span class="source {{ e.fournisseur }}">{{ {'chatgpt': 'ChatGPT', 'dreamina': 'Dreamina'}.get(e.fournisseur, 'Grok') }}</span>
     <span class="bloc-titre">{{ e.titre }}</span>
     <span class="etiquette etat">…</span>
   </header>
@@ -67,7 +67,7 @@
   {% for cle, titre, numero, legende in [
       ('prompts', 'Prompts', '01', 'les scènes de ton pack'),
       ('chatgpt', 'ChatGPT', '02', 'les planches et les images de départ'),
-      ('grok', 'Grok', '03', 'les vidéos animées'),
+      ('grok', fournisseur_video_nom, '03', 'les vidéos animées'),
       ('projet', 'Projet', '04', 'ce que tu emportes dans CapCut')] %}
   <section class="etage" data-etage="{{ cle }}">
     <header><h3>{{ titre }}</h3><span class="numero">{{ numero }}</span></header>
@@ -79,7 +79,7 @@
 </div>
 
 <p class="sous-titre">L'application descend cette page de haut en bas : d'abord les planches
-dans ChatGPT, puis pour chaque scène son image dans ChatGPT et sa vidéo dans Grok. Une
+dans ChatGPT, puis pour chaque scène son image dans ChatGPT et sa vidéo dans {{ moteur_video() }}. Une
 génération à la fois, et jamais de relance toute seule — « regénérer » est toujours ton clic.</p>
 
 <h2 class="separateur">Le détail, élément par élément</h2>
@@ -126,7 +126,7 @@ génération à la fois, et jamais de relance toute seule — « regénérer » 
 <section class="etape">
   <h2>4 · Récupérer les vidéos pour CapCut</h2>
   <div class="carte">
-    <p class="mono">Les fichiers bruts rendus par Grok, sans ré-encodage : exactement ce
+    <p class="mono">Les fichiers rendus par {{ moteur_video() }}, sans ré-encodage : exactement ce
     que tu déposes dans CapCut. <strong id="compte-videos">{{ fil.videos_pretes }}</strong>
     vidéo(s) disponible(s) sur {{ fil.scenes|length }} scène(s).</p>
     <div class="rangee" style="margin-top:10px">
@@ -171,13 +171,14 @@ function mode() { return document.getElementById('mode').value; }
 const LIBELLE_ETAT = {
   termine: 'terminé', en_cours: 'en cours', en_attente: 'en file',
   a_verifier: 'à vérifier', echec: 'échec', bloque: 'à toi de jouer', a_faire: 'à faire',
-  quota: 'limite atteinte'
+  quota: 'limite atteinte', en_calcul: 'en calcul chez {{ moteur_video() }}'
 };
 const COULEUR_ETAT = {
   termine: 'ok', en_cours: 'info', en_attente: 'info',
   a_verifier: 'attente', echec: 'ko', bloque: 'attente', a_faire: 'neutre',
-  quota: 'attente'
+  quota: 'attente', en_calcul: 'info'
 };
+const EMPREINTE_PAGE = {{ fil.empreinte_page|tojson }};
 let suivre = true;
 let cleActive = null;
 
@@ -194,8 +195,18 @@ function visuel(e) {
       ? '<video src="' + e.media + '" controls preload="metadata" playsinline></video>'
       : '<a href="' + e.media + '" target="_blank"><img src="' + e.media + '" alt=""></a>';
   }
+  const av = e.avancement;
+  if (av && (e.etat === 'en_cours' || e.etat === 'en_calcul')) {
+    // Ce que {{ moteur_video() }} affiche sur sa page, relevé toutes les 5 secondes.
+    if (av.phase === 'calcul' && av.pct !== null)
+      return '<div class="patiente avance"><div><span class="rotor"></span>{{ moteur_video() }} calcule : <strong>'
+        + av.pct + ' %</strong></div>' + barre(av.pct, 100) + '</div>';
+    if (av.phase === 'file')
+      return '<div class="patiente"><span class="rotor"></span>dans la file d\'attente de {{ moteur_video() }} — 0 %</div>';
+  }
   if (e.etat === 'en_cours') return '<div class="patiente"><span class="rotor"></span>génération en cours…</div>';
   if (e.etat === 'en_attente') return '<div class="patiente">en file d\'attente</div>';
+  if (e.etat === 'en_calcul') return '<div class="patiente"><span class="rotor"></span>en calcul chez {{ moteur_video() }}…</div>';
   return '<div class="patiente vide">' + (e.genre === 'video' ? 'pas encore de vidéo' : 'pas encore d\'image') + '</div>';
 }
 
@@ -203,7 +214,7 @@ function visuel(e) {
 const rangs = new Map();
 
 function boutons(e) {
-  if (e.etat === 'en_cours' || e.etat === 'en_attente') return '';
+  if (e.etat === 'en_cours' || e.etat === 'en_attente' || e.etat === 'en_calcul') return '';
   if (e.etat === 'a_faire') return '<button type="button" data-act="generer">Générer</button>';
   if (e.etat === 'quota') {
     // Le fournisseur a refusé faute de quota : rien n'existe chez lui, il n'y
@@ -217,6 +228,10 @@ function boutons(e) {
          + e.tache_id + '"' + (e.envoye === false ? ' data-quota="1"' : '') + '>Réessayer</button>';
     // Rien n'est parti : il n'y a rien à aller lire chez le fournisseur.
     if (e.envoye === false) return reessayer;
+    // Le fournisseur a refusé le contenu (modération) : il l'a écrit, rien
+    // n'existe chez lui. « Récupérer » ramènerait au mieux le plan d'une autre
+    // scène (19 novembre 2026, scène 5 → vidéo de la scène 4).
+    if (e.refus_contenu) return reessayer;
     // « Récupérer » d'abord, et en premier à l'écran : il va LIRE chez le
     // fournisseur un résultat peut-être déjà produit, sans rien envoyer.
     // « Réessayer » renvoie un prompt et peut payer deux fois la même image.
@@ -296,7 +311,7 @@ function peindreTuyau(fil) {
     + barre(imagesFaites, images.length);
   pied('chatgpt').textContent = imagesFaites + ' image(s) prête(s) sur ' + images.length;
 
-  // 03 · Grok — une tuile par vidéo.
+  // 03 · Vidéos (moteur vidéo en service) — une tuile par vidéo.
   const videos = fil.scenes.map(s => s.video);
   const videosFaites = videos.filter(e => e.etat === 'termine').length;
   corps('grok').innerHTML = '<div class="tuiles">' + videos.map(tuile).join('') + '</div>'
@@ -373,17 +388,21 @@ function peindre(e) {
     carte.querySelector('.actions').innerHTML = boutons(e);
   }
   const media = e.media || '';
-  if (carte.dataset.media !== media || (!media && carte.dataset.vue !== e.etat)) {
+  const vue = e.etat + '|' + (e.avancement ? e.avancement.phase + e.avancement.pct : '');
+  if (carte.dataset.media !== media || (!media && carte.dataset.vue !== vue)) {
     carte.dataset.media = media;
-    carte.dataset.vue = e.etat;
+    carte.dataset.vue = vue;
     carte.querySelector('.visuel').innerHTML = visuel(e);
   }
   const motif = carte.querySelector('.motif');
-  const texte = e.message || '';
+  const active = (window.FIL_ACTIVES || []).find(a => a.cle === e.cle);
+  const texte = e.message || (active && active.detail) || '';
   if (motif.textContent !== texte) { motif.textContent = texte; motif.hidden = !texte; }
 }
 
 function peindreTout(fil) {
+  window.FIL_ACTIVES = fil.actives || [];
+  window.SUIVI_VIF = tous(fil).some(e => e.avancement && e.avancement.phase === 'calcul');
   tous(fil).forEach(peindre);
   peindreTuyau(fil);
 
@@ -391,16 +410,34 @@ function peindreTout(fil) {
   const titre = document.getElementById('pilote-titre');
   const detail = document.getElementById('pilote-detail');
   const r = fil.production.restants;
+  const ry = fil.rythme || {};
   document.getElementById('pilote-compteurs').textContent =
-    r.planche + ' planche(s) · ' + r.image + ' image(s) · ' + r.video + ' vidéo(s) à faire';
+    r.planche + ' planche(s) · ' + r.image + ' image(s) · ' + r.video + ' vidéo(s) à faire'
+    + (ry.mesures && ry.restantes
+       ? ' — {{ moteur_video() }} met ' + ry.mini + ' à ' + ry.maxi + ' min par vidéo aujourd\'hui'
+         + ' (moyenne ' + ry.moyenne + ' min, une seule à la fois) : environ '
+         + ry.heures_restantes + ' h pour les ' + ry.restantes + ' restantes'
+       : '');
 
   const actives = fil.actives || [];
+  const enCalcul = tous(fil).filter(e => e.etat === 'en_calcul');
+  const enFile = tous(fil).filter(e => e.etat === 'en_attente').length;
   if (actives.length) {
     point.className = 'point actif';
     titre.textContent = actives.map(a => a.libelle).join('  +  ');
     detail.textContent = actives
-      .map(a => 'chez ' + a.fournisseur + ' depuis ' + (a.lance_le || '').slice(11, 19))
+      .map(a => 'chez ' + a.fournisseur + ' depuis ' + (a.lance_le || '').slice(11, 16)
+        + ' (' + Math.max(0, Math.round((Date.now() - new Date(a.lance_le)) / 60000)) + ' min)'
+        + (a.detail ? ' — ' + a.detail : ''))
       .join(' · ') + (actives.length > 1 ? ' — en parallèle' : '');
+  } else if (enCalcul.length) {
+    // Rien ne tourne DANS l'application, mais une vidéo est chez le fournisseur.
+    point.className = 'point actif';
+    titre.textContent = enCalcul.map(e => e.titre).join('  +  ') + ' — en calcul chez {{ moteur_video() }}';
+    detail.textContent = (fil.production.active
+      ? 'la chaîne est en marche : la vidéo sera rangée dès qu\'elle est prête, puis la suite partira seule'
+      : 'la vidéo sera rangée dès qu\'elle est prête ; la chaîne, elle, est arrêtée')
+      + (enFile ? ' · ' + enFile + ' autre(s) en file' : '');
   } else if (fil.production.active && fil.production.suivante) {
     point.className = 'point attente';
     titre.textContent = 'Chaîne en cours';
@@ -477,8 +514,9 @@ function peindreTout(fil) {
       + ' fenêtre(s) Chrome sur TON écran · ' + nav.memoire_mo + ' Mo';
     ligneNav.className = 'alerte-ligne';
   } else {
-    ligneNav.textContent = nav.chromes.length + ' Chrome sur l\'écran '
-      + (nav.chromes[0].affichage || '?') + ', hors de ton bureau · ' + nav.memoire_mo + ' Mo';
+    ligneNav.innerHTML = nav.chromes.length + ' Chrome sur l\'écran '
+      + (nav.chromes[0].affichage || '?') + ', hors de ton bureau · ' + nav.memoire_mo + ' Mo'
+      + ' · <a href="/navigateur/vue" target="_blank" rel="noopener">voir ce navigateur en direct</a>';
     ligneNav.className = '';
   }
 
@@ -529,7 +567,7 @@ async function agir(charge) {
 // Chaque vidéo part comme un téléchargement normal, l'une après l'autre : pas
 // d'archive à décompresser, les fichiers arrivent directement dans Téléchargements.
 async function telechargerUneParUne(bouton) {
-  const reponse = await fetch('/local/projets/' + PROJET + '/fil');
+  const reponse = await fetch('/local/projets/' + PROJET + '/fil?page=' + EMPREINTE_PAGE);
   const fil = await reponse.json();
   const liens = fil.scenes.filter(s => s.video.telechargement).map(s => s.video.telechargement);
   if (!liens.length) { dire('Aucune vidéo à télécharger pour l\'instant.', false); return; }
@@ -550,10 +588,37 @@ async function telechargerUneParUne(bouton) {
   dire(liens.length + ' vidéo(s) envoyée(s) vers tes Téléchargements.', true);
 }
 
+// Une carte est repérée par l'identifiant de sa scène. Réimporter le pack
+// recrée les scènes sous d'autres identifiants : la page ouverte avant ne
+// trouvait plus aucune carte à repeindre et restait figée sur l'ancien état
+// (20 novembre 2026, épisode 13 : « laissée de côté » et « pas encore
+// d'image » affichés pendant que la chaîne livrait les scènes 1 et 2).
+function pageDepassee(fil) {
+  // L'application a été mise à jour depuis l'ouverture de l'onglet.
+  if (fil.empreinte_page && fil.empreinte_page !== EMPREINTE_PAGE) return true;
+  return tous(fil).some(e => !document.querySelector('[data-cle="' + e.cle + '"]'));
+}
+
+function recharger() {
+  // Jamais en boucle : un seul rechargement par minute au plus.
+  let dernier = 0;
+  try { dernier = Number(sessionStorage.getItem('atelier-recharge') || 0); } catch (e) { /* stockage bloqué */ }
+  if (Date.now() - dernier < 60000) {
+    dire("Le projet a changé depuis l'ouverture de cette page : recharge-la (F5).", false);
+    return false;
+  }
+  try { sessionStorage.setItem('atelier-recharge', String(Date.now())); } catch (e) { /* stockage bloqué */ }
+  location.reload();
+  return true;
+}
+
 async function rafraichir() {
   try {
-    const reponse = await fetch('/local/projets/' + PROJET + '/fil');
-    if (reponse.ok) peindreTout(await reponse.json());
+    const reponse = await fetch('/local/projets/' + PROJET + '/fil?page=' + EMPREINTE_PAGE);
+    if (!reponse.ok) return;
+    const fil = await reponse.json();
+    if (pageDepassee(fil) && recharger()) return;
+    peindreTout(fil);
   } catch (e) { /* le serveur local redémarre peut-être : on réessaiera */ }
 }
 
@@ -636,7 +701,8 @@ peindreTout(JSON.parse(document.getElementById('fil-initial').textContent));
 // inutile de réveiller la machine toutes les 2,5 s quand rien ne bouge.
 let minuteur = null;
 function cadencer() {
-  const vif = Boolean(cleActive);
+  // Rythme vif aussi quand une vidéo est suivie chez le fournisseur (son % bouge).
+  const vif = Boolean(cleActive) || Boolean(window.SUIVI_VIF);
   const attente = vif ? 2500 : 8000;
   clearTimeout(minuteur);
   minuteur = setTimeout(async () => {
@@ -672,9 +738,14 @@ cadencer();
     La partie {{ serie.episode + 1 }} reprend ces conversations, où tes personnages ont
     déjà leur visage :
     ChatGPT {% if serie.chatgpt_chat_url %}<a class="mono" href="{{ serie.chatgpt_chat_url }}" target="_blank" rel="noopener">{{ serie.chatgpt_chat_url }}</a>{% else %}<em>aucune encore</em>{% endif %},
+    {% if moteur_video() == 'Grok' %}
     Grok {% if serie.grok_chat_url %}<a class="mono" href="{{ serie.grok_chat_url }}" target="_blank" rel="noopener">{{ serie.grok_chat_url }}</a>{% else %}<em>aucune encore</em>{% endif %}.
     Sur Grok, sa première scène commencera par « "{{ d.projet.grok_serie }}" - Épisode {{ serie.episode + 1 }} : »,
-    pas par « Nouvelle série ». Rien n'est lancé tant que tu n'as pas collé son pack.
+    pas par « Nouvelle série ».
+    {% else %}
+    {{ moteur_video() }} : chaque vidéo part avec son image de départ et les planches des personnages.
+    {% endif %}
+    Rien n'est lancé tant que tu n'as pas collé son pack.
   </p>
 </section>
 

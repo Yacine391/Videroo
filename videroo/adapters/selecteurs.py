@@ -92,6 +92,26 @@ DEFAUT: dict = {
             r"quota d'(images|utilisation|generation)",
             r"(used up|run out of|exhausted) (your|the) .{0,40}(quota|limit|credits)",
         ],
+        # Refus de MODÉRATION écrit par ChatGPT dans sa réponse à notre message
+        # (même lecture que pour Grok : sans accents, en minuscules, seulement
+        # si aucune image n'est venue et que ChatGPT a fini de répondre).
+        "refus_moderation": [
+            r"(enfrein\w*|viol\w*|ne respecte pas|contrevien\w*) .{0,40}(politiques?|regles|conditions|lignes directrices)",
+            r"(politiques?|regles) (de contenu|d'utilisation|de moderation)",
+            r"content polic(y|ies)",
+            r"violat\w* .{0,40}(polic|guideline)",
+            r"(je ne peux pas|je ne suis pas en mesure de|i can't|i cannot|i'm unable to|i am unable to) "
+            r"(generer|creer|produire|create|generate|make) (cette|cet|ce|this|that) (image|visuel|video)",
+        ],
+    },
+    # Relevés le 26 novembre 2026 ; le reste du pilotage est dans adapters/dreamina.py.
+    "dreamina": {
+        "url": "https://dreamina.capcut.com/ai-tool/home?type=video",
+        "signes_connexion": [
+            "button:has-text('Se connecter')",
+            "button:has-text('Connexion')",
+            "button:has-text('Sign in')",
+        ],
     },
     "grok": {
         "url": "https://grok.com/",
@@ -171,6 +191,30 @@ DEFAUT: dict = {
             r"plus de credits?",
             r"out of credits",
             r"quota (est )?(atteint|epuise)",
+            # Relevé le 19 novembre 2026 (le mariage forcé, épisode 6, scènes 1
+            # et 2) : « Limite de génération vidéo atteinte pour le moment — le
+            # moteur a refusé le one-shot », puis « Limite de génération vidéo
+            # toujours active », « non enregistrées (quota) ». Aucun motif ne
+            # les reconnaissait : 900 s d'attente pour rien, deux fois.
+            r"limite de generation( video)? (atteinte|toujours active|active)",
+            r"limite .{0,30}(atteinte|toujours active) .{0,60}(refuse|one-shot)",
+            r"non (enregistree|generee|creee|produite)s? \(quota\)",
+            r"quand le quota redevient",
+        ],
+        # Refus de MODÉRATION écrit par Grok dans sa réponse à notre message.
+        # Relevé le 19 novembre 2026 (Secret Pets, épisode 9, scène 5) : « Blocage
+        # modération — […] La génération de scène 5 (Kiki / Juan) a été refusée
+        # par le filtre de contenu. » Videroo attendait 900 s une vidéo qui ne
+        # pouvait pas venir. Le motif le plus parlant d'abord : c'est lui qui
+        # est cité.
+        "refus_moderation": [
+            r"(refusee?|rejetee?|bloquee?)s? par (le |la |les )?(filtre|moderation|systeme de moderation)",
+            r"filtres? de (contenu|moderation|securite)",
+            r"blocage (de )?moderation",
+            r"(blocked|rejected|refused|flagged) by (the )?(content|safety|moderation)",
+            r"content (filter|moderation)",
+            r"(was|been|got) moderated",
+            r"violat\w* .{0,40}(polic|guideline)",
         ],
         # Grok travaille encore (une seconde prise peut encore arriver).
         "signes_travail": [

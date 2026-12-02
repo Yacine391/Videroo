@@ -267,6 +267,8 @@ class TestEtatsAffiches(BaseChaine):
 
     def test_arret_avant_envoi_ne_parle_pas_de_recuperer(self):
         """Connexion demandée : rien n'est parti, il n'y a rien à récupérer."""
+        from videroo.adapters import registre
+        registre.installer()  # l'adaptateur ChatGPT réel, qui note son envoi
         tache = db.exec1(
             "INSERT INTO taches (projet_id, cible_type, cible_id, libelle, fournisseur,"
             " mode, origine, statut, envoye, message, cree_le) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -274,8 +276,9 @@ class TestEtatsAffiches(BaseChaine):
              "auto", "a_verifier", 0, "ChatGPT demande une connexion.", db.maintenant()),
         )
         etat, motif = runner.etat_cible(self.projet_id, "planche", self.perso["id"])
-        self.assertEqual(etat, runner.BLOQUE)
-        self.assertIn("AVANT tout envoi", motif)
+        # 27/11/2026 : rien n'est parti, donc la chaîne relancée la reprend
+        # d'elle-même (première fois, pas une relance) au lieu de bloquer.
+        self.assertEqual(etat, runner.A_FAIRE)
         self.assertNotIn("Récupérer le résultat", motif)
         self.assertFalse(self._element()["envoye"])
         self.assertTrue(tache)

@@ -180,7 +180,7 @@ Chrome. Pour utiliser plusieurs abonnements, repasse en « Profil dédié ».</d
         <li>Clique sur « Tester le branchement », puis « Vérifier » sur chaque compte.</li>
       </ol>
       <div class="note">Dans ce mode, Videroo agit dans ton Chrome personnel : il peut donc
-      atteindre les sites où tu es connecté. Il ne pilote que ChatGPT et Grok, et ne ferme
+      atteindre les sites où tu es connecté. Il ne pilote que ChatGPT et {{ moteur_video() }}, et ne ferme
       jamais ton navigateur.</div>
     </div>
   </div>
@@ -233,7 +233,7 @@ Chrome. Pour utiliser plusieurs abonnements, repasse en « Profil dédié ».</d
   </div>
   <div class="sep"></div>
   <form method="post" action="/admin/profil/effacer" class="rangee"
-        onsubmit="return confirm('Effacer le profil ? Tu seras déconnecté de ChatGPT et Grok.');">
+        onsubmit="return confirm('Effacer le profil ? Tu seras déconnecté de ChatGPT et {{ moteur_video() }}.');">
     <input type="text" name="confirmation" placeholder="écris EFFACER" style="width:180px">
     <button class="danger" type="submit">Déconnecter tous les comptes</button>
     <span class="mono">Supprime le profil local. Aucun projet ni média n'est touché.</span>
@@ -302,7 +302,7 @@ Chrome. Pour utiliser plusieurs abonnements, repasse en « Profil dédié ».</d
 {% endif %}
 
 <h2>Sélecteurs des sites</h2>
-<p class="sous-titre">Quand ChatGPT ou Grok changent leur interface, c'est le seul endroit à
+<p class="sous-titre">Quand ChatGPT ou {{ moteur_video() }} changent leur interface, c'est le seul endroit à
 corriger. Chaque entrée est une liste essayée dans l'ordre jusqu'à ce qu'un sélecteur
 fonctionne. Si aucun ne marche, l'application s'arrête <strong>avant</strong> d'envoyer quoi
 que ce soit et te dit lequel réparer.</p>

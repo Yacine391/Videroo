@@ -71,7 +71,7 @@
           <div class="apercu"><video src="/media/{{ p.id }}/scenes/{{ s.video_path.split('/')[-1] }}" controls preload="metadata"></video></div>
           <p class="mono">{{ '%.2f'|format(s.video_duree or 0) }} s · {{ s.video_largeur }}x{{ s.video_hauteur }} ·
              audio {{ 'oui' if s.video_audio else 'NON' }} · utile {{ '%.2f'|format(s.duree_utile) }} s</p>
-          {% if not s.video_audio %}<div class="alerte">Cette vidéo n'a pas de piste audio : les dialogues Grok sont absents.</div>{% endif %}
+          {% if not s.video_audio %}<div class="alerte">Cette vidéo n'a pas de piste audio : les dialogues sont absents.</div>{% endif %}
           {% if s.video_conforme == 0 %}
           <div class="alerte">
             <strong>Durée non conforme :</strong> {{ '%.2f'|format(s.video_duree) }} s obtenues
@@ -134,11 +134,31 @@
             <button class="doux petit" type="button" onclick="copier('img-{{ s.id }}', this)">Copier</button>
             <textarea id="img-{{ s.id }}" name="prompt_image" class="grand">{{ s.prompt_image or '' }}</textarea>
           </div>
-          <label>Prompt vidéo (Grok)</label>
+          <label>Prompt vidéo (texte du pack)</label>
           <div class="copiable">
             <button class="doux petit" type="button" onclick="copier('vid-{{ s.id }}', this)">Copier</button>
             <textarea id="vid-{{ s.id }}" name="prompt_video" class="grand">{{ s.prompt_video or '' }}</textarea>
           </div>
+          {% if s.risque_diction %}<div class="alerte">{{ s.risque_diction }}</div>{% endif %}
+          {% if moteur_video() == 'Dreamina' %}
+          <label>Prompt vidéo condensé — c'est lui qui part chez Dreamina
+            (<span id="court-n-{{ s.id }}">{{ (s.prompt_video_court or '')|length }}</span> caractères ;
+            4 000 au plus, références comprises : vise 3 800)</label>
+          <div class="copiable">
+            <button class="doux petit" type="button" onclick="copier('court-{{ s.id }}', this)">Copier</button>
+            <textarea id="court-{{ s.id }}" name="prompt_video_court" class="grand"
+              oninput="document.getElementById('court-n-{{ s.id }}').textContent = this.value.length">{{ s.prompt_video_court or '' }}</textarea>
+          </div>
+          <p class="mono">L'application le fabrique à l'import : elle garde mot pour mot les
+          répliques, l'état initial, l'action et les écrans, remplace les longs blocs généraux
+          par leur version courte, puis retire des phrases entières (les moins utiles d'abord)
+          jusqu'à tenir. Tu peux le retoucher ; vide-le pour qu'il soit refait.</p>
+          {% if s.court_retire %}
+          <details><summary>{{ s.court_retire|length }} phrase(s) du pack retirée(s) pour tenir dans la limite</summary>
+            <ul class="liste-plate mono">{% for r in s.court_retire %}<li>{{ r }}</li>{% endfor %}</ul>
+          </details>
+          {% endif %}
+          {% endif %}
           <div class="grille deux">
             <div><label>Couper au début (s)</label><input type="text" name="trim_debut" value="{{ s.trim_debut or 0 }}"></div>
             <div><label>Couper à la fin (s)</label><input type="text" name="trim_fin" value="{{ s.trim_fin or 0 }}"></div>

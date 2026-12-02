@@ -155,7 +155,7 @@ class TestProfilGrok(unittest.TestCase):
         source = (grok.__file__).replace(".pyc", ".py")
         with open(source, encoding="utf-8") as fh:
             contenu = fh.read()
-        self.assertIn('page("grok", url, ctx.profil)', contenu)
+        self.assertIn('page("grok", url, ctx.profil, recharger=True)', contenu)
 
 
 if __name__ == "__main__":
