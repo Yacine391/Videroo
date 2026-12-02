@@ -1865,6 +1865,12 @@ def demarrer_production(projet_id: int, mode: str) -> dict:
     projet = _projet(projet_id)
     if projet["archive"]:
         raise GenerationRefusee("Projet archivé : désarchive-le d'abord.")
+    if not db.q1("SELECT id FROM scenes WHERE projet_id=?", (projet_id,)):
+        raise GenerationRefusee(
+            "Ce projet n'a aucune scène : aucun pack n'y est importé. Colle le pack "
+            "de cet épisode dans l'onglet Histoire ; s'il a été refusé, le message "
+            "en rouge de l'onglet Histoire dit pourquoi et dans quel projet aller."
+        )
     if not db.q1("SELECT id FROM scenes WHERE projet_id=? AND valide=1", (projet_id,)):
         raise GenerationRefusee(
             "Aucune scène validée. Clique d'abord sur « Valider toutes les scènes "

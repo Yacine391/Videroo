@@ -122,3 +122,37 @@ class TestPackDUneAutreSerie(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLeRefusMontreLeBonProjet(unittest.TestCase):
+    """2 décembre 2026, 11:44 : le même pack recollé dans la partie 13 du
+    « Mariage forcé ». Le refus ne disait pas où aller ; puis « Lancer » a
+    répondu « Valider toutes les scènes » sur un projet sans aucune scène."""
+
+    def setUp(self):
+        tests.reinitialiser()
+        self.mariage = services.creer_projet("Le mariage forcé — Partie 12", "serie")
+        for i, nom in enumerate(("NOUR", "AMINE"), start=1):
+            ajouter(self.mariage, f"R{i}", nom)
+        self.suite = services.creer_projet("Le mariage forcé — Partie 13", "serie")
+        db.exec1("UPDATE projets SET partie_de=? WHERE id=?", (self.mariage, self.suite))
+        for i, nom in enumerate(("NOUR", "AMINE"), start=1):
+            ajouter(self.suite, f"R{i}", nom)
+        self.pote = services.creer_projet("Le pote de mon frère — Partie 4", "serie")
+        services.appliquer_pack(self.pote, services.analyser_pack(PACK_POTE, "serie", self.pote))
+
+    def test_le_refus_nomme_le_projet_ou_le_pack_est_deja(self):
+        resultat = services.analyser_pack(PACK_POTE, "serie", self.suite)
+        with self.assertRaises(services.ErreurMetier) as refus:
+            services.appliquer_pack(self.suite, resultat)
+        self.assertIn(f"#{self.pote}", str(refus.exception))
+        self.assertIn("Le pote de mon frère — Partie 4", str(refus.exception))
+        self.assertIn("déjà", str(refus.exception))
+
+    def test_lancer_un_projet_sans_scene_dit_qu_aucun_pack_n_est_importe(self):
+        from videroo import runner
+
+        with self.assertRaises(runner.GenerationRefusee) as refus:
+            runner.demarrer_production(self.suite, "auto")
+        self.assertIn("aucune scène", str(refus.exception).lower())
+        self.assertNotIn("Valider toutes", str(refus.exception))

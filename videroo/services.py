@@ -658,9 +658,38 @@ def _refuser_une_autre_histoire(
         "Ce pack raconte une autre histoire que ce projet : ses personnages ("
         + ", ".join(nouveaux) + ") ne sont pas ceux du projet ("
         + ", ".join(actuels) + f"), et {deja}. Rien n'a été enregistré, le projet "
-        "est resté tel qu'il était. Colle ce pack dans le projet de sa série (ou "
-        "crée un nouveau projet)."
+        "est resté tel qu'il était. " + _ou_va_ce_pack(projet_id, resultat, nouveaux)
     )
+
+
+def _ou_va_ce_pack(projet_id: int, resultat: parser_v6.ResultatImport,
+                   noms: list[str]) -> str:
+    """Le projet où ce pack est déjà, sinon celui qui a ses personnages."""
+    def cle(nom: str) -> str:
+        return parser_v6._sans_accents(nom or "").strip().upper()
+
+    def propre(texte: str) -> str:
+        return (texte or "").replace("\r", "").strip()
+
+    voulus = {cle(n) for n in noms}
+    brut = propre(resultat.brut)
+    meilleur, score = None, 0
+    for pr in db.q(
+        "SELECT id, nom, pack_brut FROM projets WHERE id<>? AND archive=0 ORDER BY id DESC",
+        (projet_id,),
+    ):
+        if brut and propre(pr["pack_brut"]) == brut:
+            return (f"Ce même pack est déjà importé dans le projet #{pr['id']} "
+                    f"« {pr['nom']} » : ouvre-le pour le lancer.")
+        communs = len(voulus & {cle(p["surnom"]) for p in db.q(
+            "SELECT surnom FROM personnages WHERE projet_id=?", (pr["id"],))})
+        if communs > score:
+            meilleur, score = pr, communs
+    if meilleur:
+        return (f"Ses personnages sont ceux du projet #{meilleur['id']} "
+                f"« {meilleur['nom']} » : colle-le dans la partie de cette série "
+                "qui lui correspond.")
+    return "Crée un nouveau projet pour cette histoire."
 
 
 def appliquer_pack(projet_id: int, resultat: parser_v6.ResultatImport) -> dict:
