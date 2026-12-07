@@ -386,6 +386,8 @@ def _plans_avec_prompt(lignes: list[str], suite: dict[int, int]) -> int:
 
 #: {numéro: durée} lus dans les titres « PLAN 01 — … (10 s) », toutes suites confondues.
 _durees_des_titres: dict[int, int] = {}
+#: Les personnages d'un plan lus dans une autre passe du pack (voir plus bas).
+_personnages_ailleurs: dict[int, str] = {}
 # « (10 s) », ou « | 8 s | » entre barres : « PLAN 01 — MON MUG | 8 s | 00:00–00:08 ».
 # La durée peut porter son nom : « CLIP 01 — C'EST FAUX | 00:00–00:09 | CIBLE 9 s »
 # (1er décembre 2026, saison 2 épisode 3 : les 16 plans restaient sans durée).
@@ -425,6 +427,43 @@ def _tete_de_rubrique(ligne: str) -> str | None:
     return cle(re.split(r"\s[·|]\s|\s[—–-]\s|:", _propre(ligne), maxsplit=1)[0])
 
 
+#: « PERSONNAGES : Amine, Nesrine » dans le scénario d'un plan.
+CLES_PERSONNAGES = ("personnages", "personnage", "personnages presents", "personnages a l'image")
+
+
+def _personnages_des_autres_passes(lignes: list[str], debuts: dict[int, int]) -> dict[int, str]:
+    """{numéro: « Amine, Nesrine »} lus dans une AUTRE passe des mêmes plans.
+
+    7 décembre 2026, Le mariage forcé partie 15 : le pack décrit d'abord chaque
+    « CLIP 01 — ELLE ENTRE | DURÉE CIBLE 10 s » du scénario, avec
+    « PERSONNAGES : Amine, Nesrine », puis redonne « CLIP 01 — ELLE ENTRE » avec
+    les prompts, sans ligne de références. Seule la passe des prompts est gardée
+    comme scène : les personnages de l'autre passe se perdaient, et les 16
+    scènes étaient laissées de côté faute de personnage de référence.
+    """
+    if not debuts:
+        return {}
+    m = RE_DEBUT_SCENE.match(_propre(lignes[min(debuts.values())]))
+    mot = cle(m.group(1)) if m else ""
+    gardes = set(debuts.values())
+    starts: list[tuple[int, int]] = []
+    for i, ligne in enumerate(lignes):
+        m = RE_DEBUT_SCENE.match(_propre(ligne))
+        if m and cle(m.group(1)) == mot:
+            starts.append((i, int(m.group(2))))
+    trouves: dict[int, str] = {}
+    for rang, (i, numero) in enumerate(starts):
+        if i in gardes or numero in trouves:
+            continue
+        fin = starts[rang + 1][0] if rang + 1 < len(starts) else len(lignes)
+        for ligne in lignes[i + 1:fin]:
+            trouvee = _etiquette(ligne)
+            if trouvee and trouvee[0] in CLES_PERSONNAGES and trouvee[2]:
+                trouves[numero] = trouvee[2].strip().rstrip(".")
+                break
+    return trouves
+
+
 def _fin_de_la_derniere(
     lignes: list[str], debut: int, appris: dict[str, str], vues: set[str] = frozenset()
 ) -> int:
@@ -452,6 +491,8 @@ def _corps_des_scenes(
     """(corps de chaque scène en lignes, titre de chaque scène), lus dans le texte brut."""
     lignes = texte.replace("\r\n", "\n").split("\n")
     debuts = _debuts_de_scene(lignes)
+    _personnages_ailleurs.clear()
+    _personnages_ailleurs.update(_personnages_des_autres_passes(lignes, debuts))
     corps: dict[int, list[str]] = {}
     titres: dict[int, str] = {}
     _durees_des_titres.clear()
@@ -527,6 +568,9 @@ def completer(texte: str, res) -> None:
         if scene.get("duree") is None and (scene.get("prompt_image") or scene.get("prompt_video")):
             deduite = _duree_deduite(scene, lignes)
             remplis.add("duree")
+        if not scene.get("refs_brut") and _personnages_ailleurs.get(scene["numero"]):
+            scene["refs_brut"] = _personnages_ailleurs[scene["numero"]]
+            remplis.add("refs")
         if "refs" in remplis:
             scene["refs_noms"] = parser_v6._decouper_refs(scene["refs_brut"])
             refs_remplies = True
