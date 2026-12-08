@@ -190,6 +190,10 @@ DEFAUT: dict = {
             r"de nouveau des credits",
             r"plus de credits?",
             r"out of credits",
+            # 8 décembre 2026 : « The user is out of media generation credits.
+            # Nothing was generated. » et « You've used all your credits ».
+            r"out of .{0,30}credits",
+            r"used (all|up) (your|the) .{0,20}credits",
             r"quota (est )?(atteint|epuise)",
             # Relevé le 19 novembre 2026 (le mariage forcé, épisode 6, scènes 1
             # et 2) : « Limite de génération vidéo atteinte pour le moment — le

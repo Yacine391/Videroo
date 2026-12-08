@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import time
 from pathlib import Path
 
@@ -162,6 +163,29 @@ def adresse_du_chat(page, secondes: float = 15) -> str:
         time.sleep(0.5)
     return ""
 
+
+
+#: « Resets mar. 8 déc. at 15:05. » : la phrase qui donne l'heure de retour.
+RE_PHRASE_RETOUR = r"(resets?|reinitialis\w*)\b[^\n]{0,60}?\d{1,2}[:h]\d{2}(\s*[ap]m)?"
+
+
+def citer_refus_quota(texte: str, motifs: list[str]) -> str:
+    """Le refus cité, suivi de l'heure de retour annoncée si elle est ailleurs.
+
+    8 décembre 2026 : la bannière de Grok dit « Resets mar. 8 déc. at 15:05.
+    Increase usage to keep going. » La citation ne gardait que la seconde
+    phrase : l'heure se perdait, et la chaîne restait arrêtée sans raison.
+    """
+    cite = navigateur.citer_refus(texte, motifs)
+    if not cite:
+        return ""
+    plat, index = navigateur.aplatir(texte)
+    trouve = re.search(RE_PHRASE_RETOUR, plat)
+    if trouve:
+        retour = " ".join(texte[index[trouve.start()]:index[trouve.end() - 1] + 1].split())
+        if retour not in cite:
+            cite = f"{cite} {retour}"
+    return cite
 
 class AdaptateurGrok(base.Adaptateur):
     nom = "grok-auto"
@@ -614,7 +638,7 @@ class AdaptateurGrok(base.Adaptateur):
                 _re.escape(navigateur.aplatir(signe.removeprefix("text="))[0])
                 for signe in sel.get("signes_quota", []) if signe.removeprefix("text=")
             ]
-            cite = navigateur.citer_refus(apres, motifs)
+            cite = citer_refus_quota(apres, motifs)
             if cite:
                 return f"Grok a refusé dans sa réponse : « {cite} »."
         if ctx is not None and ctx.compte_id:

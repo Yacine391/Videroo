@@ -149,11 +149,54 @@ def _plat(texte: str) -> str:
     )
 
 
-def delai_annonce(texte: str) -> timedelta | None:
-    """Le délai que le fournisseur annonce lui-même (« dans 1 heure »), ou None.
+#: « Resets mar. 8 déc. at 15:05 » (Grok, 8 décembre 2026) : une HEURE, pas un délai.
+#  Le verbe de réinitialisation est exigé : « Plan à 15:05 dans le hall » n'en est pas une.
+_RE_HEURE_RETOUR = re.compile(
+    r"\b(?:resets?|reinitialis\w*|recharg\w*|disponible)\b"
+    r"(?P<entre>[^\n]{0,40}?)\b(?:at|a|vers|des)\s+"
+    r"(?P<h>\d{1,2})[:h](?P<m>\d{2})\s*(?P<ampm>am|pm)?\b"
+)
+_RE_JOUR_DU_MOIS = re.compile(
+    r"(?<![\d:])(\d{1,2})(?:er)?\s+(?:janv|fevr|feb|mars?|avr|apr|mai|may|juin|jun"
+    r"|juil|jul|aout|aug|sept?|oct|nov|dec)"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\.?\s+(\d{1,2})\b"
+)
+
+
+def _heure_de_retour(plat: str, maintenant: datetime) -> datetime | None:
+    trouve = _RE_HEURE_RETOUR.search(plat)
+    if not trouve:
+        return None
+    heure, minute = int(trouve.group("h")), int(trouve.group("m"))
+    if trouve.group("ampm") == "pm" and heure < 12:
+        heure += 12
+    elif trouve.group("ampm") == "am" and heure == 12:
+        heure = 0
+    if heure > 23 or minute > 59:
+        return None
+    moment = maintenant.replace(hour=heure, minute=minute, second=0, microsecond=0)
+    jour = _RE_JOUR_DU_MOIS.search(trouve.group("entre"))
+    if jour:
+        numero = int(jour.group(1) or jour.group(2))
+        for decalage in range(0, 32):
+            candidat = moment + timedelta(days=decalage)
+            if candidat.day == numero and candidat > maintenant:
+                return candidat
+        return None
+    return moment if moment > maintenant else moment + timedelta(days=1)
+
+
+def delai_annonce(texte: str, maintenant: datetime | None = None) -> timedelta | None:
+    """Le délai que le fournisseur annonce lui-même (« dans 1 heure », ou
+    « Resets mar. 8 déc. at 15:05 »), ou None.
 
     On ne devine rien : sans phrase de ce genre dans SON message, pas de délai.
     """
+    maintenant = maintenant or datetime.now()
+    retour = _heure_de_retour(_plat(texte), maintenant)
+    if retour is not None:
+        delai = retour - maintenant
+        return delai if timedelta(0) < delai <= timedelta(days=8) else None
     trouve = _RE_DELAI.search(_plat(texte))
     if not trouve:
         return None
